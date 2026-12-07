@@ -25,7 +25,8 @@ those calls on to Windows' own, so controls work as before. If another mod
 already uses a `dinput8.dll`, the two can't both be installed this way.
 
 Keys: **F7** km/h or mph, **F8** HUD on or off, **F9** map zoom, **F10**
-debug view. The map works on every track: it is drawn from the game's own
+debug view; the HUD shows each key beside what it changes, as key caps in
+the game's own style. The map works on every track: it is drawn from the game's own
 track data.
 
 ## What it shows

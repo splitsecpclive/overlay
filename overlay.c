@@ -817,6 +817,48 @@ static void panel(float x, float y, float w, float h, float ui) {
     rect(L_BG, x, y, w, 3 * ui, C_ACCENT);
 }
 
+/* A box with its corners cut by `cut`, shaded from `top` to `bottom`. */
+static DWORD mix(DWORD a, DWORD b, float t) {
+    DWORD o = 0;
+    for (int s = 0; s < 32; s += 8)
+        o |= (DWORD)(((a >> s) & 255) + (((int)((b >> s) & 255) - (int)((a >> s) & 255)) * t)) << s;
+    return o;
+}
+static void cut_box(int layer, float x, float y, float w, float h, float cut, DWORD top, DWORD bottom) {
+    /* three bands: the middle one full height, the sides cut at the corners */
+    float xs[4] = {x, x + cut, x + w - cut, x + w};
+    for (int b = 0; b < 3; b++) {
+        float y0[2] = {b == 0 ? y + cut : y, b == 2 ? y + cut : y};
+        float y1[2] = {b == 0 ? y + h - cut : y + h, b == 2 ? y + h - cut : y + h};
+        float x0 = xs[b], x1 = xs[b + 1];
+        DWORD c00 = mix(top, bottom, (y0[0] - y) / h), c10 = mix(top, bottom, (y0[1] - y) / h);
+        DWORD c11 = mix(top, bottom, (y1[1] - y) / h), c01 = mix(top, bottom, (y1[0] - y) / h);
+        put(layer, x0, y0[0], c00, 0, 0);
+        put(layer, x1, y0[1], c10, 0, 0);
+        put(layer, x1, y1[1], c11, 0, 0);
+        put(layer, x0, y0[0], c00, 0, 0);
+        put(layer, x1, y1[1], c11, 0, 0);
+        put(layer, x0, y1[0], c01, 0, 0);
+    }
+}
+
+/* A key prompt in the style of the game's own (its pause menu's ESC and
+   Enter): a grey key cap with the key's name in white, then what it does in
+   the HUD's blue. h: the cap's height. Returns the x after it. */
+static float key_prompt(float x, float y, float h, float ui, const char *key, const char *action) {
+    float ks = h * 0.5f, kw = text_width(ks, key), w = kw + h * 0.9f;
+    if (w < h * 1.3f) w = h * 1.3f;
+    float edge = h * 0.07f, cut = h * 0.12f;
+    cut_box(L_FG, x, y, w, h, cut, COL(40, 40, 42, 235), COL(20, 20, 22, 235));
+    cut_box(L_FG, x + edge, y + edge, w - 2 * edge, h - 2 * edge, cut * 0.7f, COL(138, 138, 140, 245),
+            COL(98, 98, 100, 245));
+    rect(L_FG, x + edge + cut, y + edge, w - 2 * (edge + cut), 1 * ui, COL(190, 190, 192, 200));
+    text(x + (w - kw) * 0.5f, y + (h - ks) * 0.5f, ks, C_WHITE, key);
+    if (!action || !*action) return x + w;
+    float as = h * 0.62f;
+    return text(x + w + h * 0.3f, y + (h - as) * 0.5f, as, C_LABEL, action);
+}
+
 /* ---- Track ----------------------------------------------------------------- */
 
 /* The road: nodes with edge points, joined by links. Read from the game's
@@ -1543,7 +1585,7 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     if (g_debug) {
         char buf[64];
         snprintf(buf, sizeof buf, "%.0f m (F9)   %s (F11)", span, g_fov_names[g_fov_mode]);
-        text(px + 10 * ui, py + 8 * ui, 20 * ui, C_DIM, buf);
+        text(px + 10 * ui, py + 54 * ui, 20 * ui, C_DIM, buf); /* under the F9 prompt */
     }
 }
 
@@ -1626,11 +1668,12 @@ static const char *ordinal(int n) {
 }
 
 /* Top left: lap, race time, live standings and a progress bar. */
-static void build_standings(float px, float py, float ui, const Car *cars, int count,
-                            const Car *you) {
+/* Returns the y under the panel (py when nothing is drawn). */
+static float build_standings(float px, float py, float ui, const Car *cars, int count,
+                             const Car *you) {
     Progress progress[16];
     int n = read_progress(progress, 16);
-    if (n == 0 || !you) return;
+    if (n == 0 || !you) return py;
     int order[16], m = 0;
     float total[16];
     for (int i = 0; i < n; i++) {
@@ -1638,7 +1681,7 @@ static void build_standings(float px, float py, float ui, const Car *cars, int c
         total[i] = progress[i].laps * progress[i].lap_length + progress[i].distance;
         order[m++] = i;
     }
-    if (m == 0) return;
+    if (m == 0) return py;
     for (int a = 1; a < m; a++) /* insertion sort, furthest first */
         for (int b = a; b > 0 && total[order[b]] > total[order[b - 1]]; b--) {
             int t = order[b];
@@ -1715,6 +1758,7 @@ static void build_standings(float px, float py, float ui, const Car *cars, int c
         }
         y += line_h;
     }
+    return py + ph;
 }
 
 static void bar(float x, float y, float w, float ui, const char *label, float value, DWORD c,
@@ -1922,7 +1966,12 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
     float ss = 56 * ui;
     glow_text(cx - text_width(ss, buf) * 0.5f, cy + 14 * ui, ss, C_WHITE, C_GLOW, buf);
     const char *unit = g_mph ? "MPH" : "KM/H";
-    text(cx - text_width(18 * ui, unit) * 0.5f, cy + 14 * ui + ss, 18 * ui, C_LABEL, unit);
+    { /* [F7] KM/H: the key that switches the units, beside them */
+        float kh = 30 * ui, kw = 30 * ui * 1.3f, uw = text_width(18 * ui, unit), sp = 8 * ui;
+        float x0 = cx - (kw + sp + uw) * 0.5f, uy = cy + 14 * ui + ss;
+        key_prompt(x0, uy - 6 * ui, kh, ui, "F7", NULL);
+        text(x0 + kw + sp, uy, 18 * ui, C_LABEL, unit);
+    }
 
     if (g_debug) {
         float x = px - 250 * ui, y = py + size - 130 * ui, w = 230 * ui;
@@ -2000,7 +2049,16 @@ static void build(float W, float H) {
     g_world_layer = L_MAP;
     int started = engine_started(you);
     if (started) build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
-    build_standings(margin, margin, ui, cars, count, you);
+    float under = build_standings(margin, margin, ui, cars, count, you);
+    if (under > margin) {
+        float kh = 36 * ui, x = key_prompt(margin, under + 10 * ui, kh, ui, "F8", "HIDE");
+        key_prompt(x + 24 * ui, under + 10 * ui, kh, ui, "F10", g_debug ? "DEBUG OFF" : "DEBUG");
+    }
+    if (started) {
+        char zoom[32];
+        snprintf(zoom, sizeof zoom, "ZOOM %.0f M", g_zooms[g_zoom]);
+        key_prompt(margin + 8 * ui, H - mh - margin + 8 * ui, 36 * ui, ui, "F9", zoom);
+    }
     if (started) build_speedometer(W - gauge - margin, H - gauge - margin, gauge, ui, you);
     if (g_debug && has_camera) {
         View v;
