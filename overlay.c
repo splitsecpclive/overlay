@@ -1499,8 +1499,13 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         if (o[2] < NEAR_Z || o[2] > v.far_z) continue;
         to_screen(&v, o, s2);
         DWORD colour = c->ai ? COL(156, 163, 175, 255) : COL(244, 114, 182, 255);
-        float r = 6 * ui, xy[8] = {s2[0], s2[1] - r, s2[0] + r, s2[1], s2[0], s2[1] + r, s2[0] - r, s2[1]};
-        quad(L_MAP, xy, colour);
+        /* a hexagon, the game's own shape, pointed at the top and bottom:
+           drawn as its right and left halves */
+        float r = 7 * ui, hw = r * 0.866f, x = s2[0], y = s2[1];
+        float right[8] = {x, y - r, x + hw, y - r * 0.5f, x + hw, y + r * 0.5f, x, y + r};
+        float left_half[8] = {x, y - r, x, y + r, x - hw, y + r * 0.5f, x - hw, y - r * 0.5f};
+        quad(L_MAP, right, colour);
+        quad(L_MAP, left_half, colour);
         if (g_debug) label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
     }
 
