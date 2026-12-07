@@ -60,7 +60,8 @@ player's own can read `0xDEADBEEF`):
   and the map appear at the start (a car's race timer running: the intro and
   its countdown play letterboxed until then) and hide while you are wrecked
   (handling block `+0xF60` is 2, from the crash through its replay to the
-  respawn). The game's
+  respawn) or the game cuts away, as for an instant replay of a takedown (its
+  camera more than 25 m from your car; driving, it stays within about 8 m). The game's
   power bar already shows drifts, so the gauge does not. Gear and RPM
   are the engine sound's own (the server repository's `docs/game-internals.md`, "Gear and engine
   RPM").

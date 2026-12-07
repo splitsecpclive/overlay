@@ -1876,6 +1876,7 @@ static int engine_started(const Car *you) {
 
 /* The start: any car's timer (cLaps+0xBC) running. The intro, its
    countdown included, plays letterboxed until then. */
+#define CAMERA_AWAY 25.0f /* metres from your car: past it, a replay's camera */
 static int race_clock_running(void) {
     Progress progress[16];
     int n = read_progress(progress, 16);
@@ -2066,6 +2067,24 @@ static void build(float W, float H) {
     /* The map and the gauge: not in the intro (until the start), nor while
        you are wrecked (the replay, up to the respawn). */
     int started = engine_started(you) && race_clock_running() && !you->wrecked;
+    /* A replay (an instant replay of a takedown, say) films from elsewhere:
+       the camera far from your car. Logged with its distance, to tune. */
+    {
+        static int away = 0;
+        static float logged_max;
+        float dc = has_camera ? sqrtf((cam[0][0] - you->pos[0]) * (cam[0][0] - you->pos[0]) +
+                                      (cam[0][1] - you->pos[1]) * (cam[0][1] - you->pos[1]) +
+                                      (cam[0][2] - you->pos[2]) * (cam[0][2] - you->pos[2]))
+                               : 0;
+        int now_away = away ? dc > CAMERA_AWAY * 0.8f : dc > CAMERA_AWAY;
+        if (now_away != away) say("camera %.1f m from your car: %s", dc, now_away ? "a replay? map and gauge hidden" : "back on you");
+        away = now_away;
+        if (!away && dc > logged_max + 1) { /* the farthest a normal view has been, for tuning */
+            logged_max = dc;
+            if (dc > 8) say("camera up to %.1f m from your car", dc);
+        }
+        if (away) started = 0;
+    }
     if (started) build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
     float under = build_standings(margin, margin, ui, cars, count, you);
     if (under > margin) {
