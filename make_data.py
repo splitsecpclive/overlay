@@ -1,10 +1,15 @@
-"""Write the overlay's data files next to its DLL.
+"""Write the overlay's data files.
 
-    python make_data.py [out_dir] [--model downtown.ts]
+    python make_data.py [out_dir] [--server ../server] [--web ../web] [--gfx fonts.gfx]
 
-overlay-font.bin   a glyph atlas for ASCII 32-126 in the game's own HUD font,
+out_dir defaults to data/, where overlay.rc builds overlay-track.bin into
+the DLL. The server and website repositories are needed checked out (the
+server's mods/local-state/probe.py holds the model-to-game frame).
+
+overlay-font.bin   only with --gfx: a stand-in glyph atlas (the DLL reads
+                   the game's own font from its memory) for ASCII 32-126 in
                    PositecBold-Italic, drawn from its outlines in a Scaleform
-                   font library (.gfx; --gfx), alpha only: "SSF2", u16 cell
+                   font library, alpha only: "SSF2", u16 cell
                    width, cell height, columns, rows, atlas width, atlas
                    height, padding, then 95 u16 advances, then the bytes.
 overlay-track.bin  the website's reconstruction in game coordinates (metres):
@@ -19,8 +24,8 @@ overlay-track.bin  the website's reconstruction in game coordinates (metres):
                    count, then per point one edge x, y, z and the other: the
                    link's edges as smooth curves (road_curves).
 
-The track comes from the website's model (see ../local-state/probe.py); only
-Downtown has a model-to-game frame so far.
+The track comes from the website's model (see the server's
+mods/local-state/probe.py); only Downtown has a model-to-game frame so far.
 """
 import argparse
 import math
@@ -32,15 +37,9 @@ import sys
 from PIL import Image, ImageChops, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "local-state"))
-import probe  # noqa: E402
+probe = None  # the server's mods/local-state/probe.py, imported in main()
 
-# A Scaleform font library holding the game's fonts; the game's own are in
-# data/resident.ark (Split_Second_ARK_Tool.exe -e). The Hungarian translation
-# ships copies with its extra glyphs added.
-DEFAULT_GFX = "D:/Git/WentTheFox/SplitSecondMagyaritas/res/fonts1.gfx"
 DEFAULT_FONT = "PositecBold-Italic"
-DEFAULT_MODEL = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../web/resources/js/lib/tracks/downtown.ts"))
 
 
 def power_of_two(n: int) -> int:
@@ -287,13 +286,23 @@ def track(model: str) -> bytes:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("out_dir", nargs="?", default=os.path.join(HERE, "build", "x86"))
-    parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--gfx", default=DEFAULT_GFX)
+    parser.add_argument("out_dir", nargs="?", default=os.path.join(HERE, "data"))
+    parser.add_argument("--server", default=os.path.join(HERE, "..", "server"))
+    parser.add_argument("--web", default=os.path.join(HERE, "..", "web"))
+    parser.add_argument("--model", help="the track model, by default the website's downtown.ts")
+    parser.add_argument("--gfx", help="a Scaleform font library (.gfx), to write the overlay-font.bin stand-in")
     parser.add_argument("--font", default=DEFAULT_FONT)
     args = parser.parse_args()
+    global probe
+    sys.path.insert(0, os.path.join(args.server, "mods", "local-state"))
+    import probe as probe_module
+    probe = probe_module
+    model = args.model or os.path.join(args.web, "resources", "js", "lib", "tracks", "downtown.ts")
     os.makedirs(args.out_dir, exist_ok=True)
-    for name, data in (("overlay-font.bin", font_atlas(args.gfx, args.font)), ("overlay-track.bin", track(args.model))):
+    files = [("overlay-track.bin", track(model))]
+    if args.gfx:
+        files.append(("overlay-font.bin", font_atlas(args.gfx, args.font)))
+    for name, data in files:
         with open(os.path.join(args.out_dir, name), "wb") as f:
             f.write(data)
         print(f"{name}: {len(data)} bytes")

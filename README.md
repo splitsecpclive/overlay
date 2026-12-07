@@ -1,4 +1,28 @@
-# In-game overlay
+# Split/Second overlay
+
+A HUD drawn into Split/Second (PC) itself: a minimap of the road, live
+standings with gaps, and a rev gauge with gear and speed. It reads the game's
+memory and draws over its picture; it changes nothing in the game and sends
+nothing anywhere.
+
+## Install
+
+1. Download `splitsecpclive-overlay.zip` from the
+   [latest release](https://github.com/splitsecpclive/overlay/releases/latest).
+2. Put `dinput8.dll` from it into the game's folder, next to `SplitSecond.exe`
+   (Steam: right-click the game, Manage, Browse local files).
+3. Start the game. The HUD shows during races.
+
+To remove it, delete `dinput8.dll` (and `overlay.ini`, `overlay.log`) from
+that folder. The game loads it as its DirectInput DLL and the overlay passes
+those calls on to Windows' own, so controls work as before. If another mod
+already uses a `dinput8.dll`, the two can't both be installed this way.
+
+Keys: **F7** km/h or mph, **F8** HUD on or off, **F9** map zoom, **F10**
+debug view. Only Downtown Central has a road map so far; on other tracks the
+map shows the game's racing line.
+
+## What it shows
 
 `overlay.dll` draws a HUD into Split/Second itself, only while a race is
 running. It hides in menus and while loading (the race's frame counter
@@ -26,7 +50,7 @@ player's own can read `0xDEADBEEF`):
   stripes following the throttle as the engine revs; while wrecked (handling
   block `+0xF60` is 2, until the respawn) it reads 0 in N too. The game's
   power bar already shows drifts, so the gauge does not. Gear and RPM
-  are the engine sound's own (`docs/game-internals.md`, "Gear and engine
+  are the engine sound's own (the server repository's `docs/game-internals.md`, "Gear and engine
   RPM").
 
 The debug layer (F10, off by default) adds the full-screen projection (the
@@ -34,48 +58,36 @@ road, the game's AI line, every car's bounding box and name in the game
 camera's own projection), the AI line, your trail and the cars' names on the map,
 and steering, slip and RPM readouts.
 
-Everything comes from the game's memory, with the addresses in
-`docs/game-internals.md`.
+Everything comes from the game's memory, with the addresses in the server
+repository's `docs/game-internals.md` (github.com/splitsecpclive/server).
 
-## Build and run
+## Build
 
-Needs Visual Studio with the x86 C++ tools (`build.cmd` calls `VsDevCmd.bat`
-from `D:\VS2026`; set `VSDEVCMD` to its path elsewhere), Python 3 with Pillow
-and NumPy, and the website repository checked out next to this one
-(`../web`, for the Downtown model; `make_data.py --model` points elsewhere).
-The game, and so the DLL, is 32-bit.
+Needs Visual Studio with the C++ tools (any recent one; `build.cmd` finds it
+with `vswhere`, or set `VSDEVCMD` to its `VsDevCmd.bat`). The game, and so the
+DLL, is 32-bit. `build.cmd` writes `build\dinput8.dll` (for players),
+the same DLL as `overlay.dll` (to inject while developing) and `eject.exe`.
+Pushes to `main` are built by GitHub Actions; release-please keeps a release
+pull request from the Conventional Commits, and merging it publishes a release
+with the zip.
 
-1. Build the injector once: `..\telemetry-log\build.cmd` (writes
-   `..\telemetry-log\build\x86\inject_pid.exe`).
-2. Build the overlay: `build.cmd`, writing `build\x86\overlay.dll`,
-   `eject.exe`, `overlay-font.bin` and `overlay-track.bin`.
-3. Start the game, find its process id (Task Manager, or
-   `tasklist /fi "imagename eq SplitSecond.exe"`), and load the overlay:
+The track data (`data/overlay-track.bin`) is built into the DLL
+(`overlay.rc`); an `overlay-track.bin` next to the DLL takes its place.
+`make_data.py` regenerates it from the website's reconstruction, with the
+server repository (for `mods/local-state/probe.py`) and the website checked
+out next to this one:
 
 ```
-..\telemetry-log\build\x86\inject_pid.exe <pid> build\x86\overlay.dll
-build\x86\eject.exe <pid>                   unloads it; do this before rebuilding,
-                                            the game holds the DLL open
+python make_data.py data --server ../server --web ../web
 ```
 
-For local use only; do not load it in public online play.
+To try a build without restarting the game, inject it into the running game
+with the server repository's `mods/telemetry-log` injector:
 
-`build.cmd` also runs `make_data.py`, which writes `overlay-font.bin` (the
-game's HUD font) and `overlay-track.bin` next to the DLL: the website's whole
-Downtown reconstruction in game coordinates: above all the road graph
-(`downtownRoads.ts`, from the website's `scripts/derive_roads.py`), one road
-node per game track node with its two edges from where cars drove there, and
-the driven links between them. The tile key is the game's node index, so each
-road link is drawn exactly while the game's matching link is open: a route
-change shows once it is switched to, and roads side by side (a split
-carriageway) stay apart. The file also carries the older single-loop model,
-the branch and every solved tile, used only when there is no road graph. Without the file only the
-game's AI line and the cars show.
-
-The AI line only covers open track sections reachable from the rest: a
-route change that has not been taken is hidden, and every section's opening or
-closing is logged to `build\x86\overlay.log` ("track section N ... is now
-OPEN").
+```
+..\server\mods	elemetry-loguild\inject_pid.exe <pid> build\overlay.dll
+build\eject.exe <pid>      unloads it; do this before rebuilding
+```
 
 Keys, while the game has focus: **F7** switches the speed between km/h and
 mph (kept in `overlay.ini` as `units`); **F8** shows or hides the HUD; **F9**
@@ -97,8 +109,8 @@ game is in exclusive fullscreen.
 
 The text uses the game's own HUD font, PositecBold-Italic, read from the
 game's memory: the DLL finds the font object the game loaded
-(`docs/game-internals.md`, "Fonts"), decodes the outlines of its ASCII
-glyphs and draws them into an atlas itself, on its own thread at injection
+(the server repository's `docs/game-internals.md`, "Fonts"), decodes the outlines of its ASCII
+glyphs and draws them into an atlas itself, on its own thread when loaded
 (and again at a race's start if the game had not loaded it yet). No game
 file is read or shipped. Until then, `overlay-font.bin` stands in if present
 (`make_data.py --gfx` draws it from a Scaleform font library; by default the

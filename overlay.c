@@ -1,7 +1,11 @@
 /*
  * overlay.dll: draws a 3D track map and a speedometer inside Split/Second.
  *
- * Inject into the running game with ../telemetry-log's inject_pid.exe:
+ * Players put it next to SplitSecond.exe as dinput8.dll: the game loads it
+ * at start, and it passes the DirectInput calls on to the system's own
+ * dinput8.dll (dinput8.def, the end of this file). For development it can
+ * also be injected into a running game (the server repository's
+ * mods/telemetry-log has inject_pid.exe):
  *
  *   inject_pid.exe <pid> overlay.dll        (eject.exe <pid> to unload)
  *
@@ -17,7 +21,8 @@
  * (game_font()); overlay-font.bin, if present, stands in until it is found.
  * Data files, next to the DLL (make_data.py writes them):
  *   overlay-font.bin   glyph atlas (optional, see above)
- *   overlay-track.bin  track centreline in game coordinates (optional)
+ *   overlay-track.bin  track data; the DLL has a copy built in
+ *                      (data/overlay-track.bin, overlay.rc), used without it
  * Log: overlay.log next to the DLL.
  *
  * Keys: F8 shows or hides the overlay, F9 zooms the map, F10 turns the
@@ -345,6 +350,7 @@ typedef struct {
     BYTE *alpha;
 } Font;
 static Font g_font, g_game_atlas; /* g_game_atlas: filled by game_font_thread */
+static volatile UINT g_screen_h;     /* the back buffer's height, from the first frame on */
 static volatile LONG g_game_font; /* 0 not tried, 1 searching, 2 found, 3 not found, 4 in use */
 static IDirect3DTexture9 *g_texture;
 static IDirect3DDevice9 *g_texture_device;
@@ -365,6 +371,19 @@ static void *load_file(const char *name, size_t *size) {
     fclose(f);
     if (data) *size = (size_t)n;
     return data;
+}
+
+/* A data file built into the DLL (overlay.rc), copied so it can be freed. */
+static void *load_resource(int id, size_t *size) {
+    HRSRC r = FindResourceA(g_module, MAKEINTRESOURCEA(id), (LPCSTR)RT_RCDATA);
+    HGLOBAL g = r ? LoadResource(g_module, r) : NULL;
+    const void *p = g ? LockResource(g) : NULL;
+    DWORD n = r ? SizeofResource(g_module, r) : 0;
+    void *copy = p && n ? malloc(n) : NULL;
+    if (!copy) return NULL;
+    memcpy(copy, p, n);
+    *size = n;
+    return copy;
 }
 
 static void load_font(void) {
@@ -567,6 +586,7 @@ static int power_of_two(int n) {
 /* The game's font object, or 0: a scan of the game's writable memory. */
 static DWORD find_game_font(void) {
     MEMORY_BASIC_INFORMATION mbi;
+    DWORD found = 0;
     for (BYTE *a = (BYTE *)0x10000; a < (BYTE *)0x7FFF0000; a = (BYTE *)mbi.BaseAddress + mbi.RegionSize) {
         if (!VirtualQuery(a, &mbi, sizeof mbi)) break;
         if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || mbi.Protect != PAGE_READWRITE) continue;
@@ -576,13 +596,16 @@ static DWORD find_game_font(void) {
             for (size_t i = 0; i + 20 <= n; i++) {
                 if (p[i] != GAME_FONT_VTABLE) continue;
                 char name[sizeof GAME_FONT_NAME];
-                if (peek(p[i + 8], name, sizeof name) && memcmp(name, GAME_FONT_NAME, sizeof name) == 0)
-                    return (DWORD)(UINT_PTR)&p[i];
+                if (peek(p[i + 8], name, sizeof name) && memcmp(name, GAME_FONT_NAME, sizeof name) == 0) {
+                    found = (DWORD)(UINT_PTR)&p[i];
+                    break;
+                }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
+        if (found) break;
     }
-    return 0;
+    return found;
 }
 
 /* Draws the game font's ASCII glyphs into an atlas laid out like
@@ -869,6 +892,8 @@ static void add_model_line(const float (*pts)[4], int n, int closed) {
 static void load_track(void) {
     size_t size = 0, at = 8;
     BYTE *data = (BYTE *)load_file("overlay-track.bin", &size);
+    if (data) say("track data from overlay-track.bin next to the DLL");
+    else data = (BYTE *)load_resource(1, &size); /* overlay.rc */
     DWORD lines = 0, tiles = 0;
     int v4 = data && size >= 8 && memcmp(data, "SST4", 4) == 0;
     int v3 = v4 || (data && size >= 8 && memcmp(data, "SST3", 4) == 0);
@@ -2095,6 +2120,7 @@ static void overlay(IDirect3DDevice9 *d) {
     D3DSURFACE_DESC desc;
     IDirect3DSurface9_GetDesc(backbuffer, &desc);
     if (g_frames++ == 0) say("first frame: %ux%u", desc.Width, desc.Height);
+    g_screen_h = desc.Height;
     /* The throwaway device's vtable may not be the game's (fullscreen: it
        falls back to a reference device), so hook Reset on the device that
        presents. */
@@ -2238,8 +2264,84 @@ static int hook(void **vtable) {
     return 1;
 }
 
+/* ---- Sharper game text -----------------------------------------------------
+
+   Scaleform draws text from glyphs it rasterises into a cache texture. The
+   game makes a new font cache manager (GFxFontCacheManager) for a race with
+   a 1024 x 1024 texture and glyphs up to 28 pixels high, the same at any
+   resolution: larger text, such as the position and lap under the car, is a
+   28-pixel glyph stretched. The manager's SetTextureConfig (non-virtual,
+   thiscall, one pointer to 7 u32: texture width, height, count, largest
+   glyph, padding, update width, height) copies the config and starts the
+   cache with it. Its entry is hooked to scale the game's config for the
+   screen (1 at 720 lines; twice the glyph height and texture sides at 1440)
+   before the cache is built. Calling it on a cache in use crashed the game
+   (2026-12-07), hence the hook: the game calls it at its own time.
+
+   The entry's first two instructions (mov eax, [esp+4]; push ebx: 5 bytes)
+   are replaced by a jump; the hook runs them and jumps back. */
+#define GFX_SET_TEXTURE_CONFIG 0x008EBD60u
+static const BYTE g_stc_entry[] = {0x8B, 0x44, 0x24, 0x04, 0x53, 0x56, 0x57, 0x8B, 0xD9};
+static int g_stc_hooked;
+static DWORD g_stc_config[7];
+
+static const DWORD *__stdcall bigger_glyph_cache(const DWORD *config) {
+    UINT h = g_screen_h ? g_screen_h : (UINT)GetSystemMetrics(SM_CYSCREEN);
+    float k = h > 720 ? h / 720.0f : 1.0f;
+    if (k <= 1.0f || IsBadReadPtr(config, sizeof g_stc_config)) return config;
+    memcpy(g_stc_config, config, sizeof g_stc_config);
+    DWORD slot = (DWORD)(config[3] * k + 0.5f);
+    g_stc_config[3] = slot > 160 ? 160 : slot;
+    for (int i = 0; i < 2; i++) {
+        DWORD side = config[i];
+        while (side < 4096 && side < config[i] * k) side *= 2;
+        g_stc_config[i] = side;
+    }
+    say("glyph cache: the game asks for %lux%lu, glyphs up to %lu px; made %lux%lu, up to %lu px (%u lines)",
+        config[0], config[1], config[3], g_stc_config[0], g_stc_config[1], g_stc_config[3], h);
+    return g_stc_config;
+}
+
+__declspec(naked) static void hook_set_texture_config(void) {
+    __asm {
+        push ecx                     ; this
+        push dword ptr [esp + 8]     ; the config pointer
+        call bigger_glyph_cache      ; stdcall: pops it, returns the config to use
+        mov [esp + 8], eax
+        pop ecx
+        mov eax, [esp + 4]           ; the two instructions replaced
+        push ebx
+        mov edx, GFX_SET_TEXTURE_CONFIG + 5
+        jmp edx
+    }
+}
+
+static void hook_glyph_cache(void) {
+    BYTE *f = (BYTE *)(UINT_PTR)GFX_SET_TEXTURE_CONFIG;
+    DWORD old;
+    if (IsBadReadPtr(f, sizeof g_stc_entry) || memcmp(f, g_stc_entry, sizeof g_stc_entry) != 0) {
+        say("glyph cache: SetTextureConfig is not where expected (another game version?), text left as it is");
+        return;
+    }
+    if (!VirtualProtect(f, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    BYTE jump[5] = {0xE9};
+    LONG rel = (LONG)((BYTE *)hook_set_texture_config - (f + 5));
+    memcpy(jump + 1, &rel, 4);
+    memcpy(f, jump, 5);
+    VirtualProtect(f, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), f, 5);
+    g_stc_hooked = 1;
+    say("glyph cache: SetTextureConfig hooked (takes effect for the next cache the game makes)");
+}
+
 static void unhook(void) {
     DWORD old;
+    if (g_stc_hooked && VirtualProtect((void *)(UINT_PTR)GFX_SET_TEXTURE_CONFIG, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        memcpy((void *)(UINT_PTR)GFX_SET_TEXTURE_CONFIG, g_stc_entry, 5);
+        VirtualProtect((void *)(UINT_PTR)GFX_SET_TEXTURE_CONFIG, 5, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), (void *)(UINT_PTR)GFX_SET_TEXTURE_CONFIG, 5);
+        g_stc_hooked = 0;
+    }
     if (g_chained && VirtualProtect(g_chained, 5, PAGE_EXECUTE_READWRITE, &old)) {
         InterlockedExchange((volatile LONG *)(g_chained + 1), g_chained_old);
         VirtualProtect(g_chained, 5, old, &old);
@@ -2314,6 +2416,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         snprintf(path, sizeof path, "%s\\overlay.log", g_dir);
         g_log = fopen(path, "a");
         say("loaded into pid %lu", GetCurrentProcessId());
+        hook_glyph_cache();
         HANDLE thread = CreateThread(NULL, 0, install, NULL, 0, NULL);
         if (thread) CloseHandle(thread);
     } else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
@@ -2330,3 +2433,61 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     }
     return TRUE;
 }
+
+/* ---- dinput8.dll proxy --------------------------------------------------
+
+   Named dinput8.dll next to SplitSecond.exe, this DLL is what the game
+   loads for DirectInput; dinput8.def exports these, and each passes the call
+   on to the system's dinput8.dll (System32, or SysWOW64 for this 32-bit
+   game: GetSystemDirectory gives the right one). Loaded on the first call,
+   never from DllMain. */
+
+static HMODULE g_dinput8;
+
+static FARPROC real_dinput8(const char *name) {
+    if (!g_dinput8) {
+        char path[MAX_PATH];
+        UINT n = GetSystemDirectoryA(path, MAX_PATH);
+        if (!n || n + 13 > MAX_PATH) return NULL;
+        strcat(path, "\\dinput8.dll");
+        HMODULE m = LoadLibraryA(path);
+        if (!m) {
+            say("could not load %s: DirectInput will fail", path);
+            return NULL;
+        }
+        g_dinput8 = m;
+    }
+    return GetProcAddress(g_dinput8, name);
+}
+
+HRESULT WINAPI proxy_DirectInput8Create(HINSTANCE instance, DWORD version, REFIID riid, LPVOID *out,
+                                        LPUNKNOWN outer) {
+    typedef HRESULT(WINAPI * Fn)(HINSTANCE, DWORD, REFIID, LPVOID *, LPUNKNOWN);
+    Fn fn = (Fn)real_dinput8("DirectInput8Create");
+    return fn ? fn(instance, version, riid, out, outer) : E_FAIL;
+}
+
+HRESULT WINAPI proxy_DllCanUnloadNow(void) {
+    typedef HRESULT(WINAPI * Fn)(void);
+    Fn fn = (Fn)real_dinput8("DllCanUnloadNow");
+    return fn ? fn() : S_FALSE;
+}
+
+HRESULT WINAPI proxy_DllGetClassObject(REFCLSID clsid, REFIID riid, LPVOID *out) {
+    typedef HRESULT(WINAPI * Fn)(REFCLSID, REFIID, LPVOID *);
+    Fn fn = (Fn)real_dinput8("DllGetClassObject");
+    return fn ? fn(clsid, riid, out) : E_FAIL;
+}
+
+HRESULT WINAPI proxy_DllRegisterServer(void) {
+    typedef HRESULT(WINAPI * Fn)(void);
+    Fn fn = (Fn)real_dinput8("DllRegisterServer");
+    return fn ? fn() : E_FAIL;
+}
+
+HRESULT WINAPI proxy_DllUnregisterServer(void) {
+    typedef HRESULT(WINAPI * Fn)(void);
+    Fn fn = (Fn)real_dinput8("DllUnregisterServer");
+    return fn ? fn() : E_FAIL;
+}
+

@@ -1,0 +1,8 @@
+; Exports of the dinput8.dll proxy (overlay.c, the end): the game imports
+; DirectInput8Create; the rest are the system DLL's other exports.
+EXPORTS
+    DirectInput8Create = proxy_DirectInput8Create
+    DllCanUnloadNow = proxy_DllCanUnloadNow PRIVATE
+    DllGetClassObject = proxy_DllGetClassObject PRIVATE
+    DllRegisterServer = proxy_DllRegisterServer PRIVATE
+    DllUnregisterServer = proxy_DllUnregisterServer PRIVATE

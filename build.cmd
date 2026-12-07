@@ -1,15 +1,26 @@
 @echo off
+rem Builds build\x86\overlay.dll (to inject while developing) and the same DLL
+rem as build\x86\dinput8.dll (for players), and eject.exe. Needs Visual Studio
+rem with the C++ tools; VSDEVCMD may point at its VsDevCmd.bat.
 setlocal
-if not defined VSDEVCMD set "VSDEVCMD=D:\VS2026\Common7\Tools\VsDevCmd.bat"
+if not defined VSDEVCMD (
+  for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find Common7\Tools\VsDevCmd.bat`) do set "VSDEVCMD=%%i"
+)
+if not defined VSDEVCMD if exist "D:\VS2026\Common7\Tools\VsDevCmd.bat" set "VSDEVCMD=D:\VS2026\Common7\Tools\VsDevCmd.bat"
+if not defined VSDEVCMD (
+  echo Visual Studio with the C++ tools not found; set VSDEVCMD.
+  exit /b 1
+)
 call "%VSDEVCMD%" -arch=x86 -host_arch=x64 >nul
 if errorlevel 1 exit /b 1
 set HERE=%~dp0
 set OUT=%HERE%build\x86
 if not exist "%OUT%" mkdir "%OUT%"
-cl /nologo /O2 /W4 /D_CRT_SECURE_NO_WARNINGS /LD "%HERE%overlay.c" /Fo:"%OUT%\\" /Fe:"%OUT%\overlay.dll"
+rc /nologo /fo "%OUT%\overlay.res" "%HERE%overlay.rc"
 if errorlevel 1 exit /b 1
-cl /nologo /O2 /W4 /D_CRT_SECURE_NO_WARNINGS "%HERE%eject.c" /Fo:"%OUT%\\" /Fe:"%OUT%\eject.exe"
+cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /LD "%HERE%overlay.c" "%OUT%\overlay.res" /Fo:"%OUT%\\" /Fe:"%OUT%\overlay.dll" /link /DEF:"%HERE%dinput8.def"
 if errorlevel 1 exit /b 1
-python "%HERE%make_data.py" "%OUT%"
+copy /y "%OUT%\overlay.dll" "%OUT%\dinput8.dll" >nul
+cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS "%HERE%eject.c" /Fo:"%OUT%\\" /Fe:"%OUT%\eject.exe"
 if errorlevel 1 exit /b 1
 dir /b "%OUT%"

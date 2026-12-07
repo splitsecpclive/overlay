@@ -1,0 +1,2 @@
+// Built into the DLL: the track data (make_data.py writes data/overlay-track.bin).
+1 RCDATA "data\overlay-track.bin"
