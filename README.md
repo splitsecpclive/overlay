@@ -45,7 +45,8 @@ player's own can read `0xDEADBEEF`):
   car (smoothed, not the game camera), with no panel behind it and faded out
   towards its sides: the road from the game's own AI track graph (its nodes,
   their headings and widths, joined by smooth curves; only the sections open
-  in this race, so a route change shows once it is taken), the other cars (grey AI, pink players) and you as a chevron.
+  now; one that opened and closed again in this race, such as a shortcut,
+  stays in grey), the other cars (grey AI, pink players) and you as a chevron.
 - **Bottom right: a rev gauge** in the style of the game's power bar:
   engine RPM as glowing radial stripes with rounded corners, cyan up to the
   red line and red from there to the rev limiter (the gauge's end), a faint

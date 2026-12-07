@@ -845,6 +845,10 @@ static int model_link_open(int l) {
 }
 static float g_width_scale = 0.5f; /* node width +0x40 times this, each side */
 static float g_track_fwd[MAX_NODES][3]; /* per game node: its z axis, along the road */
+/* Per game link: was drivable at some point in this race. A section that
+   opened and closed again (a shortcut) stays on the map in grey; one never
+   open (another layout's route) is not drawn at all. */
+static BYTE g_track_was_open[MAX_NODES];
 
 /* Every solved tile of the reconstruction, by node index (place | extra << 8):
    joined along the game's open links they draw the tiles the website's roads
@@ -1133,7 +1137,12 @@ static void read_track_graph(void) {
     g_track.n = n;
     g_track.links = m;
     g_track.from_game = 1;
-    if (remap) track_curves();
+    if (remap) {
+        track_curves();
+        memset(g_track_was_open, 0, sizeof g_track_was_open);
+    }
+    for (int l = 0; l < m; l++)
+        if (g_track.drivable[l]) g_track_was_open[l] = 1;
     if (remap)
         for (int l = 0; l < g_roads.links; l++) {
             g_road_link[l] = -1;
@@ -1348,26 +1357,30 @@ static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int ou
     float(*cl)[3] = road == &g_roads ? g_curve_left : road == &g_track ? g_tc_left : NULL;
     float(*cr)[3] = road == &g_roads ? g_curve_right : g_tc_right;
     const int *cs = road == &g_roads ? g_curve_start : g_tc_start, *cc = road == &g_roads ? g_curve_count : g_tc_count;
-    for (int step = 0; step < 2; step++) {
-        int pass = outline ? 1 - step : step;
+    /* Sections of the game's track that were open in this race and closed
+       again (a shortcut) in grey first, the open road over them. */
+    for (int step = 0; step < 4; step++) {
+        int open = step >= 2, pass = outline ? 1 - (step & 1) : (step & 1);
+        DWORD f = open ? fill : (fill & 0xFF000000u) | 0x00262A32u;
+        DWORD e = open ? edge : COL(95, 104, 118, 150);
         for (int l = 0; l < road->links; l++) {
-            if (!link_shown(road, l)) continue;
+            if (link_shown(road, l) != open || (!open && (road != &g_track || !g_track_was_open[l]))) continue;
             int i = road->a[l], j = road->b[l];
             if (cl && cc[l] >= 2) {
                 const int s0 = cs[l];
                 for (int k = s0; k + 1 < s0 + cc[l]; k++) {
                     if (pass == 0)
-                        world_quad(v, cl[k], cl[k + 1], cr[k + 1], cr[k], fill);
+                        world_quad(v, cl[k], cl[k + 1], cr[k + 1], cr[k], f);
                     else {
-                        world_line(v, cl[k], cl[k + 1], width, edge);
-                        world_line(v, cr[k], cr[k + 1], width, edge);
+                        world_line(v, cl[k], cl[k + 1], width, e);
+                        world_line(v, cr[k], cr[k + 1], width, e);
                     }
                 }
             } else if (pass == 0) {
-                world_quad(v, road->left[i], road->left[j], road->right[j], road->right[i], fill);
+                world_quad(v, road->left[i], road->left[j], road->right[j], road->right[i], f);
             } else {
-                world_line(v, road->left[i], road->left[j], width, edge);
-                world_line(v, road->right[i], road->right[j], width, edge);
+                world_line(v, road->left[i], road->left[j], width, e);
+                world_line(v, road->right[i], road->right[j], width, e);
             }
         }
     }
