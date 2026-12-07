@@ -1585,7 +1585,7 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     if (g_debug) {
         char buf[64];
         snprintf(buf, sizeof buf, "%.0f m (F9)   %s (F11)", span, g_fov_names[g_fov_mode]);
-        text(px + 10 * ui, py + 54 * ui, 20 * ui, C_DIM, buf); /* under the F9 prompt */
+        text(px + 10 * ui, py + 8 * ui, 20 * ui, C_DIM, buf);
     }
 }
 
@@ -2058,7 +2058,8 @@ static void build(float W, float H) {
         char zoom[32];
         if (g_mph) snprintf(zoom, sizeof zoom, "ZOOM %.0f YD", g_zooms[g_zoom] * 1.09361f);
         else snprintf(zoom, sizeof zoom, "ZOOM %.0f M", g_zooms[g_zoom]);
-        key_prompt(margin + 8 * ui, H - mh - margin + 8 * ui, 36 * ui, ui, "F9", zoom);
+        float kh = 32 * ui, w = kh * 1.3f + kh * 0.3f + text_width(kh * 0.62f, zoom);
+        key_prompt(margin + (mw - w) * 0.5f, H - margin - kh, kh, ui, "F9", zoom); /* under the map */
     }
     if (started) build_speedometer(W - gauge - margin, H - gauge - margin, gauge, ui, you);
     if (g_debug && has_camera) {
