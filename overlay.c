@@ -298,6 +298,11 @@ typedef struct {
 } Layer;
 static Layer g_layers[L_COUNT];
 static RECT g_map_rect, g_label_bounds;
+/* Vertex ranges of L_MAP drawn without blending into the map's render
+   target: the road's surface, which replaces the edges under it (only its
+   outline stays) and stays see-through. Colours there are premultiplied. */
+#define MAX_REPLACE 8
+static int g_replace_from[MAX_REPLACE], g_replace_to[MAX_REPLACE], g_replace_count;
 
 static void put(int layer, float x, float y, DWORD colour, float u, float v) {
     Layer *l = &g_layers[layer];
@@ -1368,7 +1373,13 @@ static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int ou
     for (int step = 0; step < 4; step++) {
         int open = step >= 2, pass = outline ? 1 - (step & 1) : (step & 1);
         DWORD f = open ? fill : (fill & 0xFF000000u) | 0x00262A32u;
-        DWORD e = open ? edge : COL(95, 104, 118, 150);
+        DWORD e = open ? edge : COL(95, 104, 118, 110);
+        int from = g_layers[g_world_layer].n;
+        if (outline && pass == 0) { /* the surface replaces what is under it: premultiply */
+            DWORD a = f >> 24;
+            f = (a << 24) | (((f >> 16 & 255) * a / 255) << 16) | (((f >> 8 & 255) * a / 255) << 8) |
+                ((f & 255) * a / 255);
+        }
         for (int l = 0; l < road->links; l++) {
             if (link_shown(road, l) != open || (!open && (road != &g_track || !g_track_was_open[l]))) continue;
             int i = road->a[l], j = road->b[l];
@@ -1388,6 +1399,11 @@ static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int ou
                 world_line(v, road->left[i], road->left[j], width, e);
                 world_line(v, road->right[i], road->right[j], width, e);
             }
+        }
+        if (outline && pass == 0 && g_world_layer == L_MAP && g_replace_count < MAX_REPLACE &&
+            g_layers[L_MAP].n > from) {
+            g_replace_from[g_replace_count] = from;
+            g_replace_to[g_replace_count++] = g_layers[L_MAP].n;
         }
     }
 }
@@ -1456,7 +1472,7 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     v.far_z = span * 4.0f;
     g_world_layer = L_MAP;
 
-    draw_road(&v, COL(30, 50, 70, 255), COL(47, 211, 245, 230), 4 * ui, 1);
+    draw_road(&v, COL(30, 50, 70, 120), COL(47, 211, 245, 150), 3 * ui, 1);
 
     if (g_debug) {
         /* The AI's line through the drivable sections */
@@ -1488,14 +1504,16 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         if (g_debug) label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
     }
 
-    /* You: a chevron on the road, pointing along your nose */
+    /* You: a chevron on the road, pointing along your nose, its wings along
+       the car's own left (row 0), not the map's: looking sideways, the map's
+       left runs along the nose */
     float L = span * 0.035f, tip[3], bl[3], br[3], notch[3];
     if (L < 3) L = 3;
     for (int k = 0; k < 3; k++) {
-        float nose = you->rot[2][k];
+        float nose = you->rot[2][k], side = you->rot[0][k];
         tip[k] = you->pos[k] + nose * L;
-        bl[k] = you->pos[k] - nose * L * 0.7f + left[k] * L * 0.75f;
-        br[k] = you->pos[k] - nose * L * 0.7f - left[k] * L * 0.75f;
+        bl[k] = you->pos[k] - nose * L * 0.7f + side * L * 0.75f;
+        br[k] = you->pos[k] - nose * L * 0.7f - side * L * 0.75f;
         notch[k] = you->pos[k] - nose * L * 0.3f;
     }
     DWORD me = you->drifting ? C_DRIFT : C_WHITE;
@@ -1924,6 +1942,7 @@ static int race_running(const Car *you) {
 
 static void build(float W, float H) {
     for (int i = 0; i < L_COUNT; i++) g_layers[i].n = 0;
+    g_replace_count = 0;
     float ui = H / 1080.0f * 0.75f; /* a bit smaller than 1:1 at 1080p */
     Car cars[16];
     int count = read_cars(cars, 16);
@@ -1985,9 +2004,22 @@ static void flush(IDirect3DDevice9 *d, int layer, int textured) {
     }
     IDirect3DDevice9_SetRenderState(d, D3DRS_SCISSORTESTENABLE, layer == L_MAP && !g_map_offscreen);
     if (layer == L_MAP) IDirect3DDevice9_SetScissorRect(d, &g_map_rect);
-    for (int i = 0; i < l->n; i += 30000) {
-        int n = l->n - i < 30000 ? l->n - i : 30000;
-        IDirect3DDevice9_DrawPrimitiveUP(d, D3DPT_TRIANGLELIST, n / 3, l->v + i, sizeof(Vtx));
+    int r = 0;
+    for (int i = 0; i < l->n;) {
+        /* the next run: up to the next replace range's edge (offscreen map only) */
+        int replace = 0, end = l->n;
+        if (layer == L_MAP && g_map_offscreen) {
+            while (r < g_replace_count && g_replace_to[r] <= i) r++;
+            if (r < g_replace_count) {
+                if (i >= g_replace_from[r]) replace = 1, end = g_replace_to[r];
+                else end = g_replace_from[r];
+            }
+        }
+        if (end - i > 30000) end = i + 30000;
+        if (replace) IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHABLENDENABLE, FALSE);
+        IDirect3DDevice9_DrawPrimitiveUP(d, D3DPT_TRIANGLELIST, (end - i) / 3, l->v + i, sizeof(Vtx));
+        if (replace) IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHABLENDENABLE, TRUE);
+        i = end;
     }
 }
 
