@@ -849,6 +849,11 @@ static float g_track_fwd[MAX_NODES][3]; /* per game node: its z axis, along the 
    opened and closed again (a shortcut) stays on the map in grey; one never
    open (another layout's route) is not drawn at all. */
 static BYTE g_track_was_open[MAX_NODES];
+/* Whether the player's engine sound has run since the track was loaded: it
+   sits at exactly 1000 rpm, silent, through the intro, and leaves it with
+   the first revs before the countdown (recorded 2026-12-07). The gauge waits
+   for that. */
+static int g_engine_live;
 
 /* Every solved tile of the reconstruction, by node index (place | extra << 8):
    joined along the game's open links they draw the tiles the website's roads
@@ -1138,6 +1143,7 @@ static void read_track_graph(void) {
     g_track.links = m;
     g_track.from_game = 1;
     if (remap) {
+        g_engine_live = 0;
         track_curves();
         memset(g_track_was_open, 0, sizeof g_track_was_open);
     }
@@ -1769,12 +1775,17 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
     if (!you) return;
     Engine e;
     int has = read_engine(you->mph, &e);
+    if (has && !g_engine_live) {
+        if (fabsf(e.rpm - 1000.0f) < 0.5f) return; /* the intro: the engine is not running yet */
+        g_engine_live = 1;
+    }
     float cx = px + size * 0.5f, cy = py + size * 0.5f, R = size * 0.44f, band = 24 * ui;
     const float A0 = 2.3562f, SWEEP = 4.7124f; /* from bottom left, clockwise, 270 degrees */
     char buf[32];
 
     /* Before the start the car is held: speed 0, neutral, and the needle
-       follows the throttle as the engine revs. The start: any car's timer
+       shows the engine sound's revs (or follows the throttle if they can't be
+       read). The start: any car's timer
        (cLaps+0xBC) running. It is no single race clock: each car's restarts
        now and then (a respawn), so one car's alone can read 0 mid-race. */
     Progress progress[16];
@@ -1786,7 +1797,10 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
     float max_rpm = has ? e.max_rpm : 6000;
     static float revs = 1000;
     float rpm;
-    if (held || you->wrecked) {
+    if (held && has) {
+        rpm = e.rpm;
+        revs = rpm > 1000 ? rpm : 1000;
+    } else if (held || you->wrecked) {
         float target = held ? 1000 + clampf(you->accel, 0, 1) * (max_rpm * 0.97f - 1000) : 1000;
         revs += (target - revs) * (target > revs ? 0.12f : 0.06f);
         rpm = revs;
