@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/splitsecpclive/overlay/compare/v0.1.0...v0.2.0) (2026-12-07)
+
+
+### Features
+
+* an .asi build for ASI loaders, and one overlay per game ([aac4740](https://github.com/splitsecpclive/overlay/commit/aac4740c129bf6b2f46625b71051f355f2761d9b))
+
 ## 0.1.0 (2026-12-07)
 
 
