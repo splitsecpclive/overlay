@@ -1697,13 +1697,16 @@ static void build_standings(float px, float py, float ui, const Car *cars, int c
                            ordinal(k + 1) + strlen(buf));
         (void)after;
         text(x + 52 * ui, y, 26 * ui, colour, c && c->name[0] ? c->name : "?");
-        if (k > 0) {
-            float gap = total[order[0]] - total[i];
-            if (gap >= progress[i].lap_length)
-                snprintf(buf, sizeof buf, "+%d LAP%s", (int)(gap / progress[i].lap_length),
-                         gap >= 2 * progress[i].lap_length ? "S" : "");
+        /* Gaps from you: + behind you, - ahead of you (when you lead, all +).
+           Without your own progress, from the leader. */
+        int ref = mine && mine->laps >= 0 && mine->lap_length > 0 ? you->slot : order[0];
+        if (i != ref) {
+            float gap = total[ref] - total[i], len = progress[i].lap_length, a = fabsf(gap);
+            const char *sign = gap >= 0 ? "+" : "-";
+            if (a >= len)
+                snprintf(buf, sizeof buf, "%s%d LAP%s", sign, (int)(a / len), a >= 2 * len ? "S" : "");
             else
-                snprintf(buf, sizeof buf, "+%.0f m", gap);
+                snprintf(buf, sizeof buf, "%s%.0f m", sign, a);
             text(px + pw - pad - text_width(22 * ui, buf), y + 3 * ui, 22 * ui, colour, buf);
         }
         y += line_h;

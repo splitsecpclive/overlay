@@ -40,7 +40,7 @@ player's own can read `0xDEADBEEF`):
 - **Top left: the race.** Lap (laps completed + 1, of the lap count at
   `cLaps+0x8C`; both match the game's own HUD), race time, a bar with
   every car's progress along the lap, and the live standings with each car's
-  gap to the leader (metres, or laps).
+  gap to you (metres, or laps; + behind you, - ahead).
 - **Bottom left: a map**, a zoomed-out chase view from behind and above your
   car, turned with the game camera (looking left, right or back turns it too), with no panel behind it and faded out
   towards its sides: the road from the game's own AI track graph (its nodes,
