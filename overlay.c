@@ -1807,14 +1807,22 @@ static void gauge_zone(float cx, float cy, float r0, float r1, float a0, float a
     }
 }
 
+/* Whether the race's intro is over: the engine sound has left its silent
+   1000 rpm since the track was loaded (or can't be read). The map and the
+   gauge wait for it. */
+static int engine_started(const Car *you) {
+    Engine e;
+    if (!g_engine_live && you && read_engine(you->mph, &e)) {
+        if (fabsf(e.rpm - 1000.0f) < 0.5f) return 0;
+        g_engine_live = 1;
+    }
+    return 1;
+}
+
 static void build_speedometer(float px, float py, float size, float ui, const Car *you) {
     if (!you) return;
     Engine e;
     int has = read_engine(you->mph, &e);
-    if (has && !g_engine_live) {
-        if (fabsf(e.rpm - 1000.0f) < 0.5f) return; /* the intro: the engine is not running yet */
-        g_engine_live = 1;
-    }
     float cx = px + size * 0.5f, cy = py + size * 0.5f, R = size * 0.44f, band = 24 * ui;
     const float A0 = 2.3562f, SWEEP = 4.7124f; /* from bottom left, clockwise, 270 degrees */
     char buf[32];
@@ -1983,9 +1991,10 @@ static void build(float W, float H) {
 
     float margin = 24 * ui, mw = 440 * ui, mh = 300 * ui, gauge = 400 * ui;
     g_world_layer = L_MAP;
-    build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
+    int started = engine_started(you);
+    if (started) build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
     build_standings(margin, margin, ui, cars, count, you);
-    build_speedometer(W - gauge - margin, H - gauge - margin, gauge, ui, you);
+    if (started) build_speedometer(W - gauge - margin, H - gauge - margin, gauge, ui, you);
     if (g_debug && has_camera) {
         View v;
         camera_view(&v, cam, 0, 0, W, H);
