@@ -339,6 +339,15 @@ static void rect(int layer, float x, float y, float w, float h, DWORD c) {
     quad(layer, xy, c);
 }
 
+/* Per car slot: how visible its markers are (map and lap bar), easing to
+   WRECKED_ALPHA while the car is wrecked and back after the respawn. */
+#define WRECKED_ALPHA 0.25f
+static float g_car_alpha[16];
+static DWORD faded(DWORD c, int slot) {
+    float f = slot >= 0 && slot < 16 ? g_car_alpha[slot] : 1.0f;
+    return ((DWORD)((c >> 24) * f) << 24) | (c & 0x00FFFFFFu);
+}
+
 /* A hexagon, the game's own shape, pointed at the top and bottom (r: centre
    to a point), drawn as its right and left halves. */
 static void hexagon(int layer, float x, float y, float r, DWORD c) {
@@ -1510,7 +1519,7 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         to_screen(&v, o, s2);
         DWORD colour = c->ai ? COL(156, 163, 175, 255) : COL(244, 114, 182, 255);
         float r = 7 * ui;
-        hexagon(L_MAP, s2[0], s2[1], r, colour);
+        hexagon(L_MAP, s2[0], s2[1], r, faded(colour, c->slot));
         if (g_debug) label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
     }
 
@@ -1526,7 +1535,7 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         br[k] = you->pos[k] - nose * L * 0.7f - side * L * 0.75f;
         notch[k] = you->pos[k] - nose * L * 0.3f;
     }
-    DWORD me = you->drifting ? C_DRIFT : C_WHITE;
+    DWORD me = faded(you->drifting ? C_DRIFT : C_WHITE, you->slot);
     const float *t1[3] = {tip, bl, notch}, *t2[3] = {tip, notch, br};
     world_poly(&v, t1, 3, me);
     world_poly(&v, t2, 3, me);
@@ -1670,7 +1679,7 @@ static void build_standings(float px, float py, float ui, const Car *cars, int c
             for (int j = 0; j < count; j++)
                 if (cars[j].slot == i) c = &cars[j];
             DWORD colour = is_you ? C_ACCENT : c && !c->ai ? COL(244, 114, 182, 255) : C_LABEL;
-            hexagon(L_FG, cx, cy, r, colour);
+            hexagon(L_FG, cx, cy, r, faded(colour, i));
         }
     y += 30 * ui;
 
@@ -1964,6 +1973,13 @@ static void build(float W, float H) {
     for (int i = 0; i < count; i++)
         for (int k = 0; k < 3; k++) cars[i].pos[k] += cars[i].vel[k] * g_lead;
     remember(you);
+    for (int i = 0; i < count; i++) {
+        int slot = cars[i].slot;
+        if (slot < 0 || slot >= 16) continue;
+        float target = cars[i].wrecked ? WRECKED_ALPHA : 1.0f;
+        if (g_car_alpha[slot] <= 0) g_car_alpha[slot] = target; /* first seen */
+        g_car_alpha[slot] += (target - g_car_alpha[slot]) * 0.12f;
+    }
 
     float margin = 24 * ui, mw = 440 * ui, mh = 300 * ui, gauge = 400 * ui;
     g_world_layer = L_MAP;
