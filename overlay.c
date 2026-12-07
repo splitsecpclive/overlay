@@ -2066,7 +2066,7 @@ static void build(float W, float H) {
     g_world_layer = L_MAP;
     /* The map and the gauge: not in the intro (until the start), nor while
        you are wrecked (the replay, up to the respawn). */
-    int started = engine_started(you) && race_clock_running() && !you->wrecked;
+    int started = engine_started(you) && race_clock_running() && !you->wrecked, replay = 0;
     /* A replay (an instant replay of a takedown, say) films from elsewhere:
        the camera far from your car. Logged with its distance, to tune. */
     {
@@ -2084,9 +2084,12 @@ static void build(float W, float H) {
             if (dc > 8) say("camera up to %.1f m from your car", dc);
         }
         if (away) started = 0;
+        replay = away || you->wrecked;
     }
     if (started) build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
-    float under = build_standings(margin, margin, ui, cars, count, you);
+    /* the standings too hide in a replay (a wreck's, up to the respawn, or an
+       instant one) */
+    float under = replay ? margin : build_standings(margin, margin, ui, cars, count, you);
     if (under > margin) {
         float kh = 36 * ui, x = key_prompt(margin, under + 10 * ui, kh, ui, "F8", "HIDE");
         key_prompt(x + 24 * ui, under + 10 * ui, kh, ui, "F10", g_debug ? "DEBUG OFF" : "DEBUG");
