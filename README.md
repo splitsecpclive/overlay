@@ -79,7 +79,7 @@ repository's `docs/game-internals.md` (github.com/splitsecpclive/server).
 
 Needs Visual Studio with the C++ tools (any recent one; `build.cmd` finds it
 with `vswhere`, or set `VSDEVCMD` to its `VsDevCmd.bat`). The game, and so the
-DLL, is 32-bit. `build.cmd` writes `build\dinput8.dll` (for players),
+DLL, is 32-bit. `build.cmd` writes `build\x86\dinput8.dll` (for players),
 the same DLL as `overlay.dll` (to inject while developing) and `eject.exe`.
 Pushes to `main` are built by GitHub Actions; release-please keeps a release
 pull request from the Conventional Commits, and merging it publishes a release
@@ -92,15 +92,15 @@ edges from where cars drove; a live map from the server is planned instead).
 `mods/local-state/probe.py`) and the website checked out next to this one:
 
 ```
-python make_data.py build --server ../server --web ../web
+python make_data.py build\x86 --server ../server --web ../web
 ```
 
 To try a build without restarting the game, inject it into the running game
 with the server repository's `mods/telemetry-log` injector:
 
 ```
-..\server\mods	elemetry-loguild\inject_pid.exe <pid> build\overlay.dll
-build\eject.exe <pid>      unloads it; do this before rebuilding
+..\server\mods\telemetry-log\build\x86\inject_pid.exe <pid> build\x86\overlay.dll
+build\x86\eject.exe <pid>      unloads it; do this before rebuilding
 ```
 
 Keys, while the game has focus: **F7** switches the speed between km/h and
