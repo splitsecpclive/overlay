@@ -1966,11 +1966,11 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
     float ss = 56 * ui;
     glow_text(cx - text_width(ss, buf) * 0.5f, cy + 14 * ui, ss, C_WHITE, C_GLOW, buf);
     const char *unit = g_mph ? "MPH" : "KM/H";
-    { /* [F7] KM/H: the key that switches the units, beside them */
-        float kh = 30 * ui, kw = 30 * ui * 1.3f, uw = text_width(18 * ui, unit), sp = 8 * ui;
-        float x0 = cx - (kw + sp + uw) * 0.5f, uy = cy + 14 * ui + ss;
-        key_prompt(x0, uy - 6 * ui, kh, ui, "F7", NULL);
-        text(x0 + kw + sp, uy, 18 * ui, C_LABEL, unit);
+    text(cx - text_width(18 * ui, unit) * 0.5f, cy + 14 * ui + ss, 18 * ui, C_LABEL, unit);
+    { /* under the gauge: F7 and the units it switches to */
+        const char *to = g_mph ? "METRIC" : "IMPERIAL";
+        float kh = 32 * ui, w = kh * 1.3f + kh * 0.3f + text_width(kh * 0.62f, to);
+        key_prompt(cx - w * 0.5f, py + size - kh, kh, ui, "F7", to);
     }
 
     if (g_debug) {
