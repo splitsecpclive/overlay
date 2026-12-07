@@ -57,10 +57,10 @@ player's own can read `0xDEADBEEF`):
   numbers, and red stripes past the end that flash at the shift point. In the middle the gear (N standing, R rolling
   backwards; the top gear's loops counted on, as the engine sound shifts)
   and the speed (km/h, or mph with F7). The gauge
-  and the map appear once the engine starts (its sound leaves idle after the
-  race's intro). Before the start (no car's race timer running yet) the car is
-  held: 0 in N, the stripes showing the engine's revs; while wrecked (handling
-  block `+0xF60` is 2, until the respawn) it reads 0 in N too. The game's
+  and the map appear at the start (a car's race timer running: the intro and
+  its countdown play letterboxed until then) and hide while you are wrecked
+  (handling block `+0xF60` is 2, from the crash through its replay to the
+  respawn). The game's
   power bar already shows drifts, so the gauge does not. Gear and RPM
   are the engine sound's own (the server repository's `docs/game-internals.md`, "Gear and engine
   RPM").

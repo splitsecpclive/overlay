@@ -1874,6 +1874,18 @@ static int engine_started(const Car *you) {
     return 1;
 }
 
+/* The start: any car's timer (cLaps+0xBC) running. The intro, its
+   countdown included, plays letterboxed until then. */
+static int race_clock_running(void) {
+    Progress progress[16];
+    int n = read_progress(progress, 16);
+    for (int i = 0; i < n; i++)
+        if (progress[i].laps >= 0 && isfinite(progress[i].time) && progress[i].time > 0.05f &&
+            progress[i].time < 100000.0f)
+            return 1;
+    return 0;
+}
+
 static void build_speedometer(float px, float py, float size, float ui, const Car *you) {
     if (!you) return;
     Engine e;
@@ -2051,7 +2063,9 @@ static void build(float W, float H) {
 
     float margin = 24 * ui, mw = 440 * ui, mh = 300 * ui, gauge = 400 * ui;
     g_world_layer = L_MAP;
-    int started = engine_started(you);
+    /* The map and the gauge: not in the intro (until the start), nor while
+       you are wrecked (the replay, up to the respawn). */
+    int started = engine_started(you) && race_clock_running() && !you->wrecked;
     if (started) build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
     float under = build_standings(margin, margin, ui, cars, count, you);
     if (under > margin) {
