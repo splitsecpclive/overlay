@@ -856,7 +856,8 @@ static float key_prompt(float x, float y, float h, float ui, const char *key, co
     text(x + (w - kw) * 0.5f, y + (h - ks) * 0.5f, ks, C_WHITE, key);
     if (!action || !*action) return x + w;
     float as = h * 0.62f;
-    return text(x + w + h * 0.3f, y + (h - as) * 0.5f, as, C_LABEL, action);
+    /* a dark halo keeps it readable over a bright road or sky */
+    return glow_text(x + w + h * 0.3f, y + (h - as) * 0.5f, as, C_LABEL, COL(0, 0, 0, 120), action);
 }
 
 /* ---- Track ----------------------------------------------------------------- */
