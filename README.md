@@ -42,7 +42,7 @@ player's own can read `0xDEADBEEF`):
   every car's progress along the lap, and the live standings with each car's
   gap to the leader (metres, or laps).
 - **Bottom left: a map**, a zoomed-out chase view from behind and above your
-  car (smoothed, not the game camera), with no panel behind it and faded out
+  car, turned with the game camera (looking left, right or back turns it too), with no panel behind it and faded out
   towards its sides: the road from the game's own AI track graph (its nodes,
   their headings and widths, joined by smooth curves; only the sections open
   now; one that opened and closed again in this race, such as a shortcut,

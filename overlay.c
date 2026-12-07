@@ -1394,7 +1394,7 @@ static float g_map_heading[2];
 static int g_map_heading_ok;
 
 static void build_map(float px, float py, float pw, float ph, float ui, const Car *cars, int count,
-                      const Car *you) {
+                      const Car *you, float (*cam)[4]) {
     /* No panel: just the road, floating over the game, faded at its sides
        (draw_map_offscreen) */
     g_map_rect.left = (LONG)px;
@@ -1403,9 +1403,16 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     g_map_rect.bottom = (LONG)(py + ph);
     if (!you) return;
 
-    /* Heading: the car's nose, flattened and smoothed so the view swings
-       rather than snaps (it does not follow the game camera). */
+    /* Heading: the game camera's, flattened, so the map turns with it, also
+       when looking left, right or back. Without a camera, the car's nose,
+       smoothed so the view swings rather than snaps. */
+    float cx = cam ? cam[3][0] : 0, cz = cam ? cam[3][2] : 0, cl = sqrtf(cx * cx + cz * cz);
+    float lx = cam ? cam[1][0] : 0, lz = cam ? cam[1][2] : 0, ll = sqrtf(lx * lx + lz * lz);
     float nx = you->rot[2][0], nz = you->rot[2][2], nl = sqrtf(nx * nx + nz * nz);
+    if (cl > 1e-3f && ll > 1e-3f) {
+        nx = cx, nz = cz, nl = cl;
+        g_map_heading_ok = 0; /* follow the camera exactly */
+    }
     if (nl < 1e-3f) return;
     nx /= nl, nz /= nl;
     if (!g_map_heading_ok) {
@@ -1419,9 +1426,11 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         g_map_heading[0] /= l, g_map_heading[1] /= l;
     }
     float h[3] = {g_map_heading[0], 0, g_map_heading[1]};
-    /* left of the heading: the side the car's own left (row 0) is on */
+    /* left of the heading: the side the camera's left (row 1) is on, else
+       the car's own left (row 0) */
     float left[3] = {h[2], 0, -h[0]};
-    if (left[0] * you->rot[0][0] + left[2] * you->rot[0][2] < 0) left[0] = -left[0], left[2] = -left[2];
+    float sx = ll > 1e-3f ? lx : you->rot[0][0], sz = ll > 1e-3f ? lz : you->rot[0][2];
+    if (left[0] * sx + left[2] * sz < 0) left[0] = -left[0], left[2] = -left[2];
 
     float span = g_zooms[g_zoom], back = span * 0.55f, height = span * 0.42f, ahead = span * 0.3f;
     View v;
@@ -1916,7 +1925,7 @@ static void build(float W, float H) {
 
     float margin = 24 * ui, mw = 440 * ui, mh = 300 * ui, gauge = 400 * ui;
     g_world_layer = L_MAP;
-    build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you);
+    build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
     build_standings(margin, margin, ui, cars, count, you);
     build_speedometer(W - gauge - margin, H - gauge - margin, gauge, ui, you);
     if (g_debug && has_camera) {
