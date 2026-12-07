@@ -21,8 +21,13 @@ nothing anywhere.
 
 To remove it, delete `dinput8.dll` (and `overlay.ini`, `overlay.log`) from
 that folder. The game loads it as its DirectInput DLL and the overlay passes
-those calls on to Windows' own, so controls work as before. If another mod
-already uses a `dinput8.dll`, the two can't both be installed this way.
+those calls on to Windows' own, so controls work as before.
+
+If another mod already uses a `dinput8.dll` (an ASI loader, say), use
+`splitsecpclive-overlay.asi` from the zip instead: put it where that loader
+looks for `.asi` files (the game's folder, or its `scripts` or `plugins`
+folder) and leave our `dinput8.dll` out. With both installed by mistake, only
+one copy runs.
 
 Keys: **F7** km/h or mph, **F8** HUD on or off, **F9** map zoom, **F10**
 debug view; the HUD shows each key beside what it changes, as key caps in

@@ -49,8 +49,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item build/x86/dinput8.dll dist/
-          Compress-Archive -Path dist/dinput8.dll -DestinationPath dist/splitsecpclive-overlay.zip
+          Copy-Item build/x86/dinput8.dll, build/x86/splitsecpclive-overlay.asi dist/
+          Compress-Archive -Path dist/dinput8.dll, dist/splitsecpclive-overlay.asi -DestinationPath dist/splitsecpclive-overlay.zip
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

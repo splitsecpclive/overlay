@@ -1,6 +1,7 @@
 @echo off
 rem Builds build\x86\overlay.dll (to inject while developing) and the same DLL
-rem as build\x86\dinput8.dll (for players), and eject.exe. Needs Visual Studio
+rem as build\x86\dinput8.dll (for players), splitsecpclive-overlay.asi (for an
+rem ASI loader), and eject.exe. Needs Visual Studio
 rem with the C++ tools; VSDEVCMD may point at its VsDevCmd.bat.
 setlocal
 if not defined VSDEVCMD (
@@ -19,6 +20,9 @@ if not exist "%OUT%" mkdir "%OUT%"
 cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /LD "%HERE%overlay.c" /Fo:"%OUT%\\" /Fe:"%OUT%\overlay.dll" /link /DEF:"%HERE%dinput8.def"
 if errorlevel 1 exit /b 1
 copy /y "%OUT%\overlay.dll" "%OUT%\dinput8.dll" >nul
+rem The same code without the DirectInput exports, for an ASI loader
+link /nologo /DLL "%OUT%\overlay.obj" /OUT:"%OUT%\splitsecpclive-overlay.asi" /NOIMPLIB /NOEXP
+if errorlevel 1 exit /b 1
 cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS "%HERE%eject.c" /Fo:"%OUT%\\" /Fe:"%OUT%\eject.exe"
 if errorlevel 1 exit /b 1
 dir /b "%OUT%"

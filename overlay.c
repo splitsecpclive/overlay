@@ -2605,10 +2605,22 @@ static DWORD WINAPI install(LPVOID unused) {
     return 0;
 }
 
+/* One overlay per game: the same build may be loaded as dinput8.dll and as
+   an .asi (an ASI loader) at once; the second only forwards DirectInput. */
+static HANDLE g_instance_mutex;
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = instance;
         DisableThreadLibraryCalls(instance);
+        char name[64];
+        snprintf(name, sizeof name, "Local\\splitsecpclive-overlay-%lu", GetCurrentProcessId());
+        g_instance_mutex = CreateMutexA(NULL, FALSE, name);
+        if (!g_instance_mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (g_instance_mutex) CloseHandle(g_instance_mutex);
+            g_instance_mutex = NULL;
+            return TRUE; /* another copy draws the overlay */
+        }
         GetModuleFileNameA(instance, g_dir, MAX_PATH);
         char *slash = strrchr(g_dir, '\\');
         if (slash) *slash = 0;
@@ -2618,7 +2630,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         say("loaded into pid %lu", GetCurrentProcessId());
         HANDLE thread = CreateThread(NULL, 0, install, NULL, 0, NULL);
         if (thread) CloseHandle(thread);
-    } else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
+    } else if (reason == DLL_PROCESS_DETACH && reserved == NULL && g_instance_mutex) {
         /* FreeLibrary (eject.exe): restore Present and let calls in flight leave. */
         g_release_rt = 1; /* the next frame releases the map's render target */
         g_release_all = 1; /* and the font's texture */
@@ -2638,6 +2650,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         g_game_atlas.alpha = NULL;
         say("unloaded (%ld frames drawn)", g_frames);
         if (g_log) fclose(g_log);
+        CloseHandle(g_instance_mutex);
     }
     return TRUE;
 }
