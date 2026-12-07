@@ -2090,6 +2090,12 @@ static void hook_reset_slot(void **vtable);
 static IDirect3DTexture9 *g_map_rt;
 static int g_map_rt_w, g_map_rt_h, g_map_offscreen;
 static volatile LONG g_release_rt;
+/* Set when unloading: the next frame releases the font's texture too. The
+   static CRT allocates from the game's own heap and D3D's managed textures
+   keep a copy in its address space, so whatever is left on unloading stays
+   for the game's lifetime: each reload used to leak several MB, and a
+   32-bit game ran out of memory after twenty of them. */
+static volatile LONG g_release_all;
 static void release_map_rt(void) {
     if (g_map_rt) IDirect3DTexture9_Release(g_map_rt);
     g_map_rt = NULL;
@@ -2410,6 +2416,10 @@ static HRESULT WINAPI hook_present(IDirect3DDevice9 *d, const RECT *src, const R
                                    HWND window, const RGNDATA *dirty) {
     InterlockedIncrement(&g_inflight);
     if (g_release_rt) release_map_rt();
+    if (g_release_all && g_texture) {
+        IDirect3DTexture9_Release(g_texture);
+        g_texture = NULL;
+    }
     if (!g_unloading && !g_failed && !g_release_rt) {
         __try {
             overlay(d);
@@ -2575,12 +2585,21 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     } else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
         /* FreeLibrary (eject.exe): restore Present and let calls in flight leave. */
         g_release_rt = 1; /* the next frame releases the map's render target */
-        for (int i = 0; i < 100 && g_map_rt; i++) Sleep(10);
+        g_release_all = 1; /* and the font's texture */
+        for (int i = 0; i < 100 && (g_map_rt || g_texture); i++) Sleep(10);
         if (g_map_rt) say("map render target not released (no frame drawn): a Reset will fail");
         g_unloading = 1;
         unhook();
         for (int i = 0; i < 400 && g_inflight; i++) Sleep(5);
         Sleep(50);
+        /* the heap memory, which the game's process keeps otherwise */
+        for (int i = 0; i < L_COUNT; i++) {
+            free(g_layers[i].v);
+            g_layers[i].v = NULL;
+            g_layers[i].n = g_layers[i].cap = 0;
+        }
+        if (g_game_atlas.alpha) free(g_game_atlas.alpha);
+        g_game_atlas.alpha = NULL;
         say("unloaded (%ld frames drawn)", g_frames);
         if (g_log) fclose(g_log);
     }
