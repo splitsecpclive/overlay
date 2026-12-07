@@ -1705,8 +1705,12 @@ static void build_standings(float px, float py, float ui, const Car *cars, int c
             const char *sign = gap >= 0 ? "+" : "-";
             if (a >= len)
                 snprintf(buf, sizeof buf, "%s%d LAP%s", sign, (int)(a / len), a >= 2 * len ? "S" : "");
-            else
+            else if (!g_mph)
                 snprintf(buf, sizeof buf, "%s%.0f m", sign, a);
+            else if (a * 1.09361f < 1760) /* with mph (F7): yards, miles from 1760 yd */
+                snprintf(buf, sizeof buf, "%s%.0f yd", sign, a * 1.09361f);
+            else
+                snprintf(buf, sizeof buf, "%s%.1f mi", sign, a / 1609.344f);
             text(px + pw - pad - text_width(22 * ui, buf), y + 3 * ui, 22 * ui, colour, buf);
         }
         y += line_h;
