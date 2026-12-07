@@ -7,7 +7,7 @@ nothing anywhere.
 
 ![The HUD in a race, drifting in second: standings top left, the map bottom left, the rev gauge bottom right](docs/race.jpg)
 
-| | |
+| On a straight, a rival just wrecked | In traffic at the start |
 |---|---|
 | ![On a straight, a rival just wrecked](docs/straight.jpg) | ![In traffic at the start, the standings with gaps to you](docs/traffic.jpg) |
 
