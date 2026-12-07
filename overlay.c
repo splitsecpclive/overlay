@@ -1983,7 +1983,9 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
     float ss = 56 * ui;
     glow_text(cx - text_width(ss, buf) * 0.5f, cy + 14 * ui, ss, C_WHITE, C_GLOW, buf);
     const char *unit = g_mph ? "MPH" : "KM/H";
-    text(cx - text_width(18 * ui, unit) * 0.5f, cy + 14 * ui + ss, 18 * ui, C_LABEL, unit);
+    /* The same dark halo as the key prompts: on a bright road the grey label
+       was lost. */
+    glow_text(cx - text_width(18 * ui, unit) * 0.5f, cy + 14 * ui + ss, 18 * ui, C_LABEL, COL(0, 0, 0, 120), unit);
     { /* under the gauge: F7 and the units it switches to */
         const char *to = g_mph ? "METRIC" : "IMPERIAL";
         float kh = 32 * ui, w = kh * 1.3f + kh * 0.3f + text_width(kh * 0.62f, to);
