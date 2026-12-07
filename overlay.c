@@ -1213,8 +1213,11 @@ static void read_track_graph(void) {
         track_curves();
         memset(g_track_was_open, 0, sizeof g_track_was_open);
     }
-    for (int l = 0; l < m; l++)
-        if (g_track.drivable[l]) g_track_was_open[l] = 1;
+    /* Loading, the game opens every section, then closes most of them: open
+       sections are remembered only from the engine's start, after the intro. */
+    if (g_engine_live)
+        for (int l = 0; l < m; l++)
+            if (g_track.drivable[l]) g_track_was_open[l] = 1;
     if (remap)
         for (int l = 0; l < g_roads.links; l++) {
             g_road_link[l] = -1;
