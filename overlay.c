@@ -350,7 +350,6 @@ typedef struct {
     BYTE *alpha;
 } Font;
 static Font g_font, g_game_atlas; /* g_game_atlas: filled by game_font_thread */
-static volatile UINT g_screen_h;     /* the back buffer's height, from the first frame on */
 static volatile LONG g_game_font; /* 0 not tried, 1 searching, 2 found, 3 not found, 4 in use */
 static IDirect3DTexture9 *g_texture;
 static IDirect3DDevice9 *g_texture_device;
@@ -2120,7 +2119,6 @@ static void overlay(IDirect3DDevice9 *d) {
     D3DSURFACE_DESC desc;
     IDirect3DSurface9_GetDesc(backbuffer, &desc);
     if (g_frames++ == 0) say("first frame: %ux%u", desc.Width, desc.Height);
-    g_screen_h = desc.Height;
     /* The throwaway device's vtable may not be the game's (fullscreen: it
        falls back to a reference device), so hook Reset on the device that
        presents. */
@@ -2264,84 +2262,8 @@ static int hook(void **vtable) {
     return 1;
 }
 
-/* ---- Sharper game text -----------------------------------------------------
-
-   Scaleform draws text from glyphs it rasterises into a cache texture. The
-   game makes a new font cache manager (GFxFontCacheManager) for a race with
-   a 1024 x 1024 texture and glyphs up to 28 pixels high, the same at any
-   resolution: larger text, such as the position and lap under the car, is a
-   28-pixel glyph stretched. The manager's SetTextureConfig (non-virtual,
-   thiscall, one pointer to 7 u32: texture width, height, count, largest
-   glyph, padding, update width, height) copies the config and starts the
-   cache with it. Its entry is hooked to scale the game's config for the
-   screen (1 at 720 lines; twice the glyph height and texture sides at 1440)
-   before the cache is built. Calling it on a cache in use crashed the game
-   (2026-12-07), hence the hook: the game calls it at its own time.
-
-   The entry's first two instructions (mov eax, [esp+4]; push ebx: 5 bytes)
-   are replaced by a jump; the hook runs them and jumps back. */
-#define GFX_SET_TEXTURE_CONFIG 0x008EBD60u
-static const BYTE g_stc_entry[] = {0x8B, 0x44, 0x24, 0x04, 0x53, 0x56, 0x57, 0x8B, 0xD9};
-static int g_stc_hooked;
-static DWORD g_stc_config[7];
-
-static const DWORD *__stdcall bigger_glyph_cache(const DWORD *config) {
-    UINT h = g_screen_h ? g_screen_h : (UINT)GetSystemMetrics(SM_CYSCREEN);
-    float k = h > 720 ? h / 720.0f : 1.0f;
-    if (k <= 1.0f || IsBadReadPtr(config, sizeof g_stc_config)) return config;
-    memcpy(g_stc_config, config, sizeof g_stc_config);
-    DWORD slot = (DWORD)(config[3] * k + 0.5f);
-    g_stc_config[3] = slot > 160 ? 160 : slot;
-    for (int i = 0; i < 2; i++) {
-        DWORD side = config[i];
-        while (side < 4096 && side < config[i] * k) side *= 2;
-        g_stc_config[i] = side;
-    }
-    say("glyph cache: the game asks for %lux%lu, glyphs up to %lu px; made %lux%lu, up to %lu px (%u lines)",
-        config[0], config[1], config[3], g_stc_config[0], g_stc_config[1], g_stc_config[3], h);
-    return g_stc_config;
-}
-
-__declspec(naked) static void hook_set_texture_config(void) {
-    __asm {
-        push ecx                     ; this
-        push dword ptr [esp + 8]     ; the config pointer
-        call bigger_glyph_cache      ; stdcall: pops it, returns the config to use
-        mov [esp + 8], eax
-        pop ecx
-        mov eax, [esp + 4]           ; the two instructions replaced
-        push ebx
-        mov edx, GFX_SET_TEXTURE_CONFIG + 5
-        jmp edx
-    }
-}
-
-static void hook_glyph_cache(void) {
-    BYTE *f = (BYTE *)(UINT_PTR)GFX_SET_TEXTURE_CONFIG;
-    DWORD old;
-    if (IsBadReadPtr(f, sizeof g_stc_entry) || memcmp(f, g_stc_entry, sizeof g_stc_entry) != 0) {
-        say("glyph cache: SetTextureConfig is not where expected (another game version?), text left as it is");
-        return;
-    }
-    if (!VirtualProtect(f, 5, PAGE_EXECUTE_READWRITE, &old)) return;
-    BYTE jump[5] = {0xE9};
-    LONG rel = (LONG)((BYTE *)hook_set_texture_config - (f + 5));
-    memcpy(jump + 1, &rel, 4);
-    memcpy(f, jump, 5);
-    VirtualProtect(f, 5, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), f, 5);
-    g_stc_hooked = 1;
-    say("glyph cache: SetTextureConfig hooked (takes effect for the next cache the game makes)");
-}
-
 static void unhook(void) {
     DWORD old;
-    if (g_stc_hooked && VirtualProtect((void *)(UINT_PTR)GFX_SET_TEXTURE_CONFIG, 5, PAGE_EXECUTE_READWRITE, &old)) {
-        memcpy((void *)(UINT_PTR)GFX_SET_TEXTURE_CONFIG, g_stc_entry, 5);
-        VirtualProtect((void *)(UINT_PTR)GFX_SET_TEXTURE_CONFIG, 5, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), (void *)(UINT_PTR)GFX_SET_TEXTURE_CONFIG, 5);
-        g_stc_hooked = 0;
-    }
     if (g_chained && VirtualProtect(g_chained, 5, PAGE_EXECUTE_READWRITE, &old)) {
         InterlockedExchange((volatile LONG *)(g_chained + 1), g_chained_old);
         VirtualProtect(g_chained, 5, old, &old);
@@ -2416,7 +2338,6 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         snprintf(path, sizeof path, "%s\\overlay.log", g_dir);
         g_log = fopen(path, "a");
         say("loaded into pid %lu", GetCurrentProcessId());
-        hook_glyph_cache();
         HANDLE thread = CreateThread(NULL, 0, install, NULL, 0, NULL);
         if (thread) CloseHandle(thread);
     } else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
