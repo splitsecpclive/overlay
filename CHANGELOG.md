@@ -1,0 +1,34 @@
+# Changelog
+
+## 0.1.0 (2026-12-07)
+
+
+### Features
+
+* draw the map from the game's own track graph, on every track ([2e5aca5](https://github.com/splitsecpclive/overlay/commit/2e5aca523348d33c00a2f3dffe6155154476ab7d))
+* drop-in dinput8.dll release built by CI ([bb3e933](https://github.com/splitsecpclive/overlay/commit/bb3e933c3fe0748f148f352b6348d8c857e2ac1f))
+* F7 under the gauge, named for the units it switches to ([a31528e](https://github.com/splitsecpclive/overlay/commit/a31528eeda593543ad9e6c0c7315d39111c997a4))
+* F9 under the map, like F7 under the gauge ([c00ff6f](https://github.com/splitsecpclive/overlay/commit/c00ff6fbff40dc88f65eca622c822bc238250a7e))
+* fade out wrecked cars on the map and the lap bar until they respawn ([c3c90db](https://github.com/splitsecpclive/overlay/commit/c3c90dbc560397b25f434ed63d13a5b5a21b0d88))
+* hexagons on the lap bar too ([66a39e0](https://github.com/splitsecpclive/overlay/commit/66a39e0aba526bc01095fca71bc509af9a283d37))
+* keep shortcuts that closed again on the map, in grey ([dbe58ed](https://github.com/splitsecpclive/overlay/commit/dbe58edccf37d8cbcb246fb6f6216bbbe265ee11))
+* key prompts beside the HUD, in the game's key-cap style ([a73cec4](https://github.com/splitsecpclive/overlay/commit/a73cec43c5645a7db558a06e11a4de20c486aec6))
+* other cars as hexagons on the map, the game's own shape ([5173d5d](https://github.com/splitsecpclive/overlay/commit/5173d5dd9f5da1ace08a6f65ef7d092db8644dc7))
+* standings gaps in yards and miles with mph ([1805d8c](https://github.com/splitsecpclive/overlay/commit/1805d8cc958395fceafe5cf8f950e3d939283894))
+* standings gaps measured from you, not the leader ([58ceee0](https://github.com/splitsecpclive/overlay/commit/58ceee016b5fc48bd3dcd6ab325cad7c573e1077))
+* the gauge waits for the engine to start after the intro ([ec55f76](https://github.com/splitsecpclive/overlay/commit/ec55f76f90f0b8dda6f41b1007e5a108b4b52f59))
+* the map appears with the gauge, once the engine starts ([18fed88](https://github.com/splitsecpclive/overlay/commit/18fed88b14dcefb783f6f29c9c9c946dc9169c02))
+* turn the map with the game camera, looking back included ([cc4a8e3](https://github.com/splitsecpclive/overlay/commit/cc4a8e398aa2915c48494dced9f61d6eeb11c150))
+
+
+### Bug Fixes
+
+* a dark halo around the key prompts' labels, readable on a bright road ([6fdf37b](https://github.com/splitsecpclive/overlay/commit/6fdf37b7477aad5f8101989297c58542dee2fa11))
+* free the font texture and heap memory when unloading ([44cc441](https://github.com/splitsecpclive/overlay/commit/44cc4416516285adbbdcad0b9eaffdcb3b9b69c4))
+* grey only shortcuts that opened after the intro ([ed4bab7](https://github.com/splitsecpclive/overlay/commit/ed4bab7f659db508db7636e400bf425b272bd2f6))
+* hide the map and gauge during an instant replay ([8e2f58b](https://github.com/splitsecpclive/overlay/commit/8e2f58bea2160c467e1ba4d4d1ec5a4a6a9043b8))
+* hide the standings too in a wreck's or an instant replay ([dd4945a](https://github.com/splitsecpclive/overlay/commit/dd4945adf03501b9f9430148c461472e61228232))
+* keep your chevron on the map when looking sideways; a lighter road ([8c6235d](https://github.com/splitsecpclive/overlay/commit/8c6235d480297f10eece39036adfb52dae692f19))
+* leave the game's glyph cache as it is ([7b6b57e](https://github.com/splitsecpclive/overlay/commit/7b6b57ece65f2413bd757317f498b8c0ce32246d))
+* no map or gauge in the intro or a wreck's replay ([d44c71e](https://github.com/splitsecpclive/overlay/commit/d44c71e1728756ab00a7f2738d9552ce3ea1736f))
+* the map's zoom in yards with mph ([58568c3](https://github.com/splitsecpclive/overlay/commit/58568c3c784b656da85f2c3b3175fee2057e695e))
