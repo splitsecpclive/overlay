@@ -2056,7 +2056,8 @@ static void build(float W, float H) {
     }
     if (started) {
         char zoom[32];
-        snprintf(zoom, sizeof zoom, "ZOOM %.0f M", g_zooms[g_zoom]);
+        if (g_mph) snprintf(zoom, sizeof zoom, "ZOOM %.0f YD", g_zooms[g_zoom] * 1.09361f);
+        else snprintf(zoom, sizeof zoom, "ZOOM %.0f M", g_zooms[g_zoom]);
         key_prompt(margin + 8 * ui, H - mh - margin + 8 * ui, 36 * ui, ui, "F9", zoom);
     }
     if (started) build_speedometer(W - gauge - margin, H - gauge - margin, gauge, ui, you);
