@@ -2,8 +2,8 @@
 
     python make_data.py [out_dir] [--server ../server] [--web ../web] [--gfx fonts.gfx]
 
-out_dir defaults to data/, where overlay.rc builds overlay-track.bin into
-the DLL. The server and website repositories are needed checked out (the
+out_dir defaults to build/x86, next to the DLL: for development only, the
+release draws the game's own track graph. The server and website repositories are needed checked out (the
 server's mods/local-state/probe.py holds the model-to-game frame).
 
 overlay-font.bin   only with --gfx: a stand-in glyph atlas (the DLL reads
@@ -286,7 +286,7 @@ def track(model: str) -> bytes:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("out_dir", nargs="?", default=os.path.join(HERE, "data"))
+    parser.add_argument("out_dir", nargs="?", default=os.path.join(HERE, "build", "x86"))
     parser.add_argument("--server", default=os.path.join(HERE, "..", "server"))
     parser.add_argument("--web", default=os.path.join(HERE, "..", "web"))
     parser.add_argument("--model", help="the track model, by default the website's downtown.ts")

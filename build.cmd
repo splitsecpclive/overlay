@@ -16,9 +16,7 @@ if errorlevel 1 exit /b 1
 set HERE=%~dp0
 set OUT=%HERE%build\x86
 if not exist "%OUT%" mkdir "%OUT%"
-rc /nologo /fo "%OUT%\overlay.res" "%HERE%overlay.rc"
-if errorlevel 1 exit /b 1
-cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /LD "%HERE%overlay.c" "%OUT%\overlay.res" /Fo:"%OUT%\\" /Fe:"%OUT%\overlay.dll" /link /DEF:"%HERE%dinput8.def"
+cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /LD "%HERE%overlay.c" /Fo:"%OUT%\\" /Fe:"%OUT%\overlay.dll" /link /DEF:"%HERE%dinput8.def"
 if errorlevel 1 exit /b 1
 copy /y "%OUT%\overlay.dll" "%OUT%\dinput8.dll" >nul
 cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS "%HERE%eject.c" /Fo:"%OUT%\\" /Fe:"%OUT%\eject.exe"

@@ -25,8 +25,8 @@ those calls on to Windows' own, so controls work as before. If another mod
 already uses a `dinput8.dll`, the two can't both be installed this way.
 
 Keys: **F7** km/h or mph, **F8** HUD on or off, **F9** map zoom, **F10**
-debug view. Only Downtown Central has a road map so far; on other tracks the
-map shows the game's racing line.
+debug view. The map works on every track: it is drawn from the game's own
+track data.
 
 ## What it shows
 
@@ -43,8 +43,9 @@ player's own can read `0xDEADBEEF`):
   gap to the leader (metres, or laps).
 - **Bottom left: a map**, a zoomed-out chase view from behind and above your
   car (smoothed, not the game camera), with no panel behind it and faded out
-  towards its sides: the reconstructed road where the game's track is open,
-  the other cars (grey AI, pink players) and you as a chevron.
+  towards its sides: the road from the game's own AI track graph (its nodes,
+  their headings and widths, joined by smooth curves; only the sections open
+  in this race, so a route change shows once it is taken), the other cars (grey AI, pink players) and you as a chevron.
 - **Bottom right: a rev gauge** in the style of the game's power bar:
   engine RPM as glowing radial stripes with rounded corners, cyan up to the
   red line and red from there to the rev limiter (the gauge's end), a faint
@@ -77,14 +78,14 @@ Pushes to `main` are built by GitHub Actions; release-please keeps a release
 pull request from the Conventional Commits, and merging it publishes a release
 with the zip.
 
-The track data (`data/overlay-track.bin`) is built into the DLL
-(`overlay.rc`); an `overlay-track.bin` next to the DLL takes its place.
-`make_data.py` regenerates it from the website's reconstruction, with the
-server repository (for `mods/local-state/probe.py`) and the website checked
-out next to this one:
+For development, an `overlay-track.bin` next to the DLL replaces the game's
+track graph on the map with the website's Downtown reconstruction (the road
+edges from where cars drove; a live map from the server is planned instead).
+`make_data.py` writes it, with the server repository (for
+`mods/local-state/probe.py`) and the website checked out next to this one:
 
 ```
-python make_data.py data --server ../server --web ../web
+python make_data.py build --server ../server --web ../web
 ```
 
 To try a build without restarting the game, inject it into the running game
