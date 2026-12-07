@@ -339,6 +339,16 @@ static void rect(int layer, float x, float y, float w, float h, DWORD c) {
     quad(layer, xy, c);
 }
 
+/* A hexagon, the game's own shape, pointed at the top and bottom (r: centre
+   to a point), drawn as its right and left halves. */
+static void hexagon(int layer, float x, float y, float r, DWORD c) {
+    float hw = r * 0.866f;
+    float right[8] = {x, y - r, x + hw, y - r * 0.5f, x + hw, y + r * 0.5f, x, y + r};
+    float left[8] = {x, y - r, x, y + r, x - hw, y + r * 0.5f, x - hw, y - r * 0.5f};
+    quad(layer, right, c);
+    quad(layer, left, c);
+}
+
 static void line(int layer, float x0, float y0, float x1, float y1, float width, DWORD c) {
     float dx = x1 - x0, dy = y1 - y0, l = sqrtf(dx * dx + dy * dy);
     if (l < 0.01f) return;
@@ -1499,13 +1509,8 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         if (o[2] < NEAR_Z || o[2] > v.far_z) continue;
         to_screen(&v, o, s2);
         DWORD colour = c->ai ? COL(156, 163, 175, 255) : COL(244, 114, 182, 255);
-        /* a hexagon, the game's own shape, pointed at the top and bottom:
-           drawn as its right and left halves */
-        float r = 7 * ui, hw = r * 0.866f, x = s2[0], y = s2[1];
-        float right[8] = {x, y - r, x + hw, y - r * 0.5f, x + hw, y + r * 0.5f, x, y + r};
-        float left_half[8] = {x, y - r, x, y + r, x - hw, y + r * 0.5f, x - hw, y - r * 0.5f};
-        quad(L_MAP, right, colour);
-        quad(L_MAP, left_half, colour);
+        float r = 7 * ui;
+        hexagon(L_MAP, s2[0], s2[1], r, colour);
         if (g_debug) label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
     }
 
@@ -1665,8 +1670,7 @@ static void build_standings(float px, float py, float ui, const Car *cars, int c
             for (int j = 0; j < count; j++)
                 if (cars[j].slot == i) c = &cars[j];
             DWORD colour = is_you ? C_ACCENT : c && !c->ai ? COL(244, 114, 182, 255) : C_LABEL;
-            float xy[8] = {cx, cy - r, cx + r, cy, cx, cy + r, cx - r, cy};
-            quad(L_FG, xy, colour);
+            hexagon(L_FG, cx, cy, r, colour);
         }
     y += 30 * ui;
 
