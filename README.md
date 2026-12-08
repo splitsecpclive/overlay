@@ -67,7 +67,8 @@ player's own can read `0xDEADBEEF`):
   red line and red from there to the rev limiter (the gauge's end), a faint
   dot where a stripe is unlit, a thin frame, notches every 1000 rpm without
   numbers, and red stripes past the end that flash at the shift point. In the middle the gear (N standing, R rolling
-  backwards; the top gear's loops counted on, as the engine sound shifts)
+  backwards; the gearbox's gear, so the engine sound's extra upshifts in
+  top gear show only as the revs dropping)
   and the speed (km/h, or mph with F7). The gauge
   and the map appear at the start (a car's race timer running: the intro and
   its countdown play letterboxed until then) and hide while you are wrecked
