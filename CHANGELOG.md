@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0](https://github.com/splitsecpclive/overlay/compare/v0.2.0...v0.3.0) (2026-12-08)
+
+
+### Features
+
+* run in a borderless window, so alt-tab no longer freezes the game ([4bb358e](https://github.com/splitsecpclive/overlay/commit/4bb358ec3d19c63257e52737da8b8af381c7029d))
+
+
+### Bug Fixes
+
+* a dark halo behind the speed unit, like the key prompts ([b4030fa](https://github.com/splitsecpclive/overlay/commit/b4030fafa990f82f89fd54abbd7a496a49f2140a))
+* hide the HUD after a survival bomb too, not only a wreck ([6d6cd5a](https://github.com/splitsecpclive/overlay/commit/6d6cd5a55bae484de775df769f3c42b2fd08e328))
+* show the gearbox's gear, not the engine sound's upshifts ([2252ba6](https://github.com/splitsecpclive/overlay/commit/2252ba64dd14cc804bb72508753eae16c9645490))
+
 ## [0.2.0](https://github.com/splitsecpclive/overlay/compare/v0.1.0...v0.2.0) (2026-12-07)
 
 
