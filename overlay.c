@@ -90,7 +90,9 @@ static DWORD word(DWORD address) {
 
 typedef struct {
     int slot, local, ai, handling, drifting;
-    int wrecked; /* handling block +0xF60: 7 driving, 2 from a wreck to the respawn */
+    int wrecked; /* handling block +0xF60: 7 driving; 2 from a wreck to the respawn, 1 from
+                    a survival bomb's (2026-12-08: about 3 s each, then 7 again) */
+    int car_state, car_state2; /* +0xF60 and +0xF64, logged as they change */
     DWORD state;
     float steer, brake, accel;
     float pos[3];
@@ -145,10 +147,13 @@ static int read_cars(Car *cars, int max) {
             DWORD block = handling + HANDLING_STRIDE * slot;
             BYTE drifting;
             int car_state = 0;
+            c->car_state = c->car_state2 = -1;
             if (peek(block + 0xF4C, &c->mph, 4) && peek(block + 0xF58, &c->slip, 4) &&
                 peek(block + 0xF88, &drifting, 1)) {
                 c->drifting = drifting != 0;
-                c->wrecked = peek(block + 0xF60, &car_state, 4) && car_state == 2;
+                c->wrecked = peek(block + 0xF60, &car_state, 4) && (car_state == 1 || car_state == 2);
+                c->car_state = car_state;
+                if (!peek(block + 0xF64, &c->car_state2, 4)) c->car_state2 = -1;
                 c->handling = 1;
             }
             c->has_box = peek(block + 0xF2C, c->box_min, 12) && peek(block + 0xF3C, c->box_max, 12) &&
@@ -2041,6 +2046,20 @@ static void build(float W, float H) {
     for (int i = 0; i < count; i++)
         if (cars[i].local && !cars[i].ai) you = &cars[i];
     if (!race_running(you)) return;
+    /* Your car's state words as they change, to learn what a wreck that the
+       overlay misses (a survival bomb, say) looks like. */
+    {
+        static int last_state = -1, last_state2 = -1;
+        static DWORD last_vstate = 0xFFFFFFFF;
+        if (you && (you->car_state != last_state || you->car_state2 != last_state2 ||
+                    you->state != last_vstate)) {
+            say("your car: handling +0xF60 %d, +0xF64 %d, vehicle +0x67C 0x%lx%s", you->car_state,
+                you->car_state2, (unsigned long)you->state, you->wrecked ? " (wrecked)" : "");
+            last_state = you->car_state;
+            last_state2 = you->car_state2;
+            last_vstate = you->state;
+        }
+    }
     float cam[4][4];
     int has_camera = read_camera(cam);
     for (int i = 0; i < count; i++)
