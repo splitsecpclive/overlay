@@ -2437,6 +2437,82 @@ static void overlay(IDirect3DDevice9 *d) {
     IDirect3DSurface9_Release(backbuffer);
 }
 
+/* ---- Borderless window ------------------------------------------------------
+
+   The game has no windowed mode, and in exclusive fullscreen an alt-tab
+   loses its device and often freezes it for good, with or without the
+   overlay (seen 2026-12-08). With `borderless = 1` in overlay.ini (the
+   default), a fullscreen device the game asks for is made windowed at the
+   same resolution, and its window a borderless popup over its monitor:
+   alt-tab is then an ordinary window switch and the device is never lost.
+   Read once, when the game creates its device. */
+
+static int g_borderless = -1; /* -1: not read yet */
+
+static int borderless_wanted(void) {
+    if (g_borderless < 0) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        g_borderless = GetPrivateProfileIntA("overlay", "borderless", 1, path) != 0;
+        say("borderless window %s", g_borderless ? "on" : "off (borderless = 0)");
+    }
+    return g_borderless;
+}
+
+/* Turns a fullscreen request into a windowed one, in place. */
+static int make_windowed(D3DPRESENT_PARAMETERS *pp) {
+    if (!pp || pp->Windowed || !borderless_wanted()) return 0;
+    pp->Windowed = TRUE;
+    pp->FullScreen_RefreshRateInHz = 0;
+    if (pp->PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE)
+        pp->PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    return 1;
+}
+
+/* A borderless popup covering the window's monitor. */
+static void cover_monitor(HWND window) {
+    if (!window) return;
+    MONITORINFO info;
+    info.cbSize = sizeof info;
+    if (!GetMonitorInfoA(MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY), &info)) return;
+    RECT r = info.rcMonitor;
+    SetWindowLongA(window, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+    SetWindowLongA(window, GWL_EXSTYLE, GetWindowLongA(window, GWL_EXSTYLE) & ~(WS_EX_TOPMOST | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME));
+    SetWindowPos(window, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+}
+
+typedef HRESULT(WINAPI *CreateDeviceFn)(IDirect3D9 *, UINT, D3DDEVTYPE, HWND, DWORD,
+                                        D3DPRESENT_PARAMETERS *, IDirect3DDevice9 **);
+static CreateDeviceFn g_create_device;
+static void **g_create_slot;
+
+static HRESULT WINAPI hook_create_device(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE type, HWND focus,
+                                         DWORD flags, D3DPRESENT_PARAMETERS *pp,
+                                         IDirect3DDevice9 **out) {
+    if (make_windowed(pp)) {
+        HWND window = pp->hDeviceWindow ? pp->hDeviceWindow : focus;
+        cover_monitor(window);
+        say("CreateDevice: fullscreen %ux%u made a borderless window", pp->BackBufferWidth,
+            pp->BackBufferHeight);
+    }
+    return g_create_device(d3d, adapter, type, focus, flags, pp, out);
+}
+
+/* IDirect3D9::CreateDevice is slot 16; every IDirect3D9 shares the vtable. */
+static void hook_create_slot(void **vtable) {
+    DWORD old;
+    if (vtable[16] == (void *)hook_create_device) return;
+    if (!VirtualProtect(&vtable[16], 4, PAGE_READWRITE, &old)) {
+        say("could not hook CreateDevice: no borderless window");
+        return;
+    }
+    g_create_device = (CreateDeviceFn)vtable[16];
+    g_create_slot = &vtable[16];
+    InterlockedExchangePointer(&vtable[16], (void *)hook_create_device);
+    VirtualProtect(&vtable[16], 4, old, &old);
+}
+
 /* ---- Hooking Present ----------------------------------------------------- */
 
 typedef HRESULT(WINAPI *PresentFn)(IDirect3DDevice9 *, const RECT *, const RECT *, HWND,
@@ -2476,6 +2552,15 @@ static ResetFn g_reset;
 static void **g_reset_slot;
 static HRESULT WINAPI hook_reset(IDirect3DDevice9 *d, D3DPRESENT_PARAMETERS *pp) {
     release_map_rt(); /* a default-pool resource left alive makes Reset fail */
+    if (make_windowed(pp)) {
+        D3DDEVICE_CREATION_PARAMETERS created;
+        HWND window = pp->hDeviceWindow;
+        if (!window && SUCCEEDED(IDirect3DDevice9_GetCreationParameters(d, &created)))
+            window = created.hFocusWindow;
+        cover_monitor(window);
+        say("Reset: fullscreen %ux%u kept a borderless window", pp->BackBufferWidth,
+            pp->BackBufferHeight);
+    }
     return g_reset(d, pp);
 }
 
@@ -2555,6 +2640,11 @@ static void unhook(void) {
         VirtualProtect(g_reset_slot, 4, old, &old);
         g_reset_slot = NULL;
     }
+    if (g_create_slot && VirtualProtect(g_create_slot, 4, PAGE_READWRITE, &old)) {
+        InterlockedExchangePointer(g_create_slot, (void *)g_create_device);
+        VirtualProtect(g_create_slot, 4, old, &old);
+        g_create_slot = NULL;
+    }
     if (g_hotpatched && VirtualProtect(g_hotpatched - 5, 7, PAGE_EXECUTE_READWRITE, &old)) {
         *(volatile WORD *)g_hotpatched = 0xFF8B; /* mov edi, edi, first */
         memcpy(g_hotpatched - 5, g_original, 5);
@@ -2572,6 +2662,13 @@ static void unhook(void) {
 /* A throwaway device gives the address of Present; the game's device shares it. */
 static DWORD WINAPI install(LPVOID unused) {
     (void)unused;
+    /* CreateDevice first: the game must not create its device before the
+       hook is in. The font and track can wait. */
+    IDirect3D9 *early = Direct3DCreate9(D3D_SDK_VERSION);
+    if (early) {
+        hook_create_slot(*(void ***)early);
+        IDirect3D9_Release(early);
+    }
     load_font();
     want_game_font();
     load_track();

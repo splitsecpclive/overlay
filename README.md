@@ -19,6 +19,13 @@ nothing anywhere.
    (Steam: right-click the game, Manage, Browse local files).
 3. Start the game. The HUD shows during races.
 
+The game then runs in a borderless window covering the screen instead of
+exclusive fullscreen, at the resolution it is set to. The game has no
+windowed mode of its own, and in exclusive fullscreen an alt-tab can freeze
+it for good, with or without this overlay; in the window, alt-tab is an
+ordinary switch. `borderless=0` in `overlay.ini` (next to the DLL) turns this
+off.
+
 To remove it, delete `dinput8.dll` (and `overlay.ini`, `overlay.log`) from
 that folder. The game loads it as its DirectInput DLL and the overlay passes
 those calls on to Windows' own, so controls work as before.
@@ -120,6 +127,8 @@ Settings, in `build\x86\overlay.ini` (read every 30 frames):
 [overlay]
 lead=0.033        seconds to move cars along their velocity (they trail the picture)
 width_scale=0.5   each road edge is the node width times this from the centre
+borderless=1      run in a borderless window, not exclusive fullscreen (read
+                  once, when the game creates its device)
 ```
 
 Creating `build\x86\capture.request` makes the overlay save the next finished
