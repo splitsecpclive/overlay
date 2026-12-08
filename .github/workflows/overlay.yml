@@ -1,8 +1,10 @@
 name: Overlay
 
 # Builds the overlay DLL. On main, release-please keeps a release pull request
-# up to date from the Conventional Commits; merging it tags a version, and the
-# zip built in that run is attached to its release.
+# up to date from the Conventional Commits; merging it tags a version and
+# opens its release as a draft. The zip built in that run is attached to the
+# draft, which is then published: releases here are immutable once published,
+# so nothing can be attached after (v0.3.0 was published without its zip).
 on:
   push:
     branches: [ main ]
@@ -58,10 +60,12 @@ jobs:
           path: dist/splitsecpclive-overlay.zip
           if-no-files-found: error
 
-      - name: Attach to the release
+      - name: Attach to the release and publish it
         if: needs.release.outputs.created == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.release.outputs.tag }}
-        run: gh release upload "$TAG" dist/splitsecpclive-overlay.zip
+        run: |
+          gh release upload "$TAG" dist/splitsecpclive-overlay.zip
+          gh release edit "$TAG" --draft=false --latest
