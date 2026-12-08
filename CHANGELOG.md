@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/splitsecpclive/overlay/compare/v0.3.0...v0.3.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* attach the zip to each release before it is published ([1258254](https://github.com/splitsecpclive/overlay/commit/1258254077635b06a6e10dd0bb09cd6539f9f0fa))
+
 ## [0.3.0](https://github.com/splitsecpclive/overlay/compare/v0.2.0...v0.3.0) (2026-12-08)
 
 
