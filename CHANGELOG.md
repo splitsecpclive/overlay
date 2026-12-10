@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/splitsecpclive/overlay/compare/v0.3.1...v0.4.0) (2026-12-10)
+
+
+### Features
+
+* show the tutorial's drone cars and follow the letterbox ([cf61803](https://github.com/splitsecpclive/overlay/commit/cf618036d701250fe5c8f48b89b55da995795f15))
+
 ## [0.3.1](https://github.com/splitsecpclive/overlay/compare/v0.3.0...v0.3.1) (2026-12-08)
 
 
