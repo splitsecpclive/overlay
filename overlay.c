@@ -2262,19 +2262,28 @@ static int race_running(const Car *you) {
 /* The game's cinematic letterbox: black bars across the top and bottom of the
    frame, in the intro and its countdown, a pause, a wreck's replay, an
    instant replay and on the results screen. They are drawn and animated by
-   the game's UI (Blink/GFx), so there is no game value to read; the bars'
-   state comes from the race's own state in build(), and the HUD's opacity
-   ramps at about their pace (in over about a third of a second, out over
-   about three quarters) instead of hiding in one step. */
+   the game's UI (Blink/GFx), so there is no game value to read: the bars'
+   state comes from the race's own state in build(), and the HUD follows
+   their animation in time. Measured off the bars: they slam in over about
+   0.4 s, so the HUD fades out over 0.3 s; they slide out over about a second,
+   so the HUD waits out the first 0.45 s (the bars lie over its corners
+   anyway) and fades back in over the rest. */
 static void fade_hud(int bars) {
     static ULONGLONG last;
     static int was = -1;
+    static float hold; /* seconds left of the bars' retraction, before fading in */
     ULONGLONG now = GetTickCount64();
     float dt = last ? (float)(now - last) / 1000.0f : 0.0f;
     last = now;
     if (dt > 0.1f) dt = 0.1f; /* a hitch must not skip the fade */
-    g_hud_alpha = bars ? clampf(g_hud_alpha - dt / 0.30f, 0.0f, 1.0f)
-                       : clampf(g_hud_alpha + dt / 0.75f, 0.0f, 1.0f);
+    if (bars) {
+        hold = 0.45f;
+        g_hud_alpha = clampf(g_hud_alpha - dt / 0.30f, 0.0f, 1.0f);
+    } else if (hold > 0.0f) {
+        hold -= dt;
+    } else {
+        g_hud_alpha = clampf(g_hud_alpha + dt / 0.55f, 0.0f, 1.0f);
+    }
     if (bars != was) say("letterbox %s: fading the HUD %s", bars ? "in" : "out", bars ? "out" : "in");
     was = bars;
 }
