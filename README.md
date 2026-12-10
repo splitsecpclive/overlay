@@ -5,7 +5,7 @@ standings with gaps, and a rev gauge with gear and speed. It reads the game's
 memory and draws over its picture; it changes nothing in the game and sends
 nothing anywhere.
 
-![The HUD in a race, drifting in second: standings top left, the map bottom left, the rev gauge bottom right](docs/race.jpg)
+![The HUD in a race, drifting: standings top left, the map bottom left, the rev gauge bottom right](docs/race.jpg)
 
 | On a straight, a rival just wrecked | In traffic at the start |
 |---|---|
