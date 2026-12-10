@@ -26,8 +26,7 @@
  * Log: overlay.log next to the DLL.
  *
  * Keys: F8 shows or hides the overlay, F9 zooms the map, F10 turns the
- * full-screen projection off and on, F11 picks how the camera's two angles
- * are read as the field of view.
+ * full-screen projection off and on.
  */
 #define CINTERFACE
 #define COBJMACROS
@@ -90,10 +89,10 @@ static DWORD word(DWORD address) {
 
 typedef struct {
     int slot, local, ai, handling, drifting;
-    int wrecked; /* handling block +0xF60: 7 driving; 2 from a wreck to the respawn, 1 from
-                    a survival bomb's (2026-12-08: about 3 s each, then 7 again) */
+    int wrecked; /* handling +0xF60 is 2 from a wreck to the respawn, 1 from a survival
+                    bomb; your vehicle +0x67C also leaves 0x1D through the crash cinematic */
     int car_state, car_state2; /* +0xF60 and +0xF64, logged as they change */
-    DWORD state;
+    DWORD state, vehicle;
     float steer, brake, accel;
     float pos[3];
     float rot[3][4]; /* rows: left, up, nose */
@@ -108,6 +107,52 @@ static int finite3(const float *v) {
     return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]);
 }
 
+static int read_car(Car *c, DWORD v, int slot, int local, int ai, DWORD player, DWORD handling) {
+    memset(c, 0, sizeof *c);
+    c->slot = slot;
+    c->local = local;
+    c->ai = ai;
+    c->vehicle = v;
+    if (player) {
+        if (!peek(player + 0x78, c->name, 32)) c->name[0] = 0;
+        c->name[32] = 0;
+        for (char *ch = c->name; *ch; ch++)
+            if (*ch < 32 || *ch > 126) *ch = '?';
+    }
+    if (!peek(v + 0x500, &c->steer, 4) || !peek(v + 0x518, &c->brake, 4) ||
+        !peek(v + 0x538, &c->accel, 4) || !peek(v + 0x67C, &c->state, 4) ||
+        !peek(v + 0x175C, c->pos, 12) || !peek(v + 0x177C, c->rot, 48) ||
+        !peek(v + 0x17BC, c->vel, 12) || !finite3(c->pos) || !finite3(c->vel))
+        return 0;
+    if (handling) {
+        DWORD block = handling + HANDLING_STRIDE * slot;
+        BYTE drifting;
+        int car_state = 0;
+        c->car_state = c->car_state2 = -1;
+        if (peek(block + 0xF4C, &c->mph, 4) && peek(block + 0xF58, &c->slip, 4) &&
+            peek(block + 0xF88, &drifting, 1)) {
+            c->drifting = drifting != 0;
+            /* The handling block's state says 2 while the car is wrecked, but
+               it can flip back to 7 while the game still plays the crash
+               cinematic; 0x1D is the vehicle state +0x67C only on track (and
+               only then does the game send updates) and the other values seen
+               through a wreck were 0x18, 0x17, 0x9 and 0x1.  Count both, so
+               the HUD stays hidden for the whole wreck; for the other cars
+               keep to the handling state (a remote car's state can change
+               while it is not updated). */
+            c->wrecked = (peek(block + 0xF60, &car_state, 4) && (car_state == 1 || car_state == 2)) ||
+                         (c->local && c->state != 0x1D);
+            c->car_state = car_state;
+            if (!peek(block + 0xF64, &c->car_state2, 4)) c->car_state2 = -1;
+            c->handling = 1;
+        }
+        c->has_box = peek(block + 0xF2C, c->box_min, 12) && peek(block + 0xF3C, c->box_max, 12) &&
+                     finite3(c->box_min) && finite3(c->box_max) &&
+                     c->box_max[0] > c->box_min[0] && c->box_max[2] - c->box_min[2] < 30.0f;
+    }
+    return 1;
+}
+
 static int read_cars(Car *cars, int max) {
     if (word(RUN_STATE) != RUN_STATE_VTABLE) return 0;
     DWORD race = word(RUN_STATE + 0x10);
@@ -115,7 +160,7 @@ static int read_cars(Car *cars, int max) {
     if (!sub) return 0;
     DWORD updaters = word(sub + 0x130), groups = word(sub + 0x134);
     DWORD count = updaters ? word(updaters + 4) : 0;
-    if (!groups || count == 0 || count > 16) return 0;
+    if (!groups || count > 16) return 0;
     DWORD handling = word(HANDLING_TABLE);
     int n = 0;
     for (DWORD i = 0; i < count && n < max; i++) {
@@ -129,38 +174,21 @@ static int read_cars(Car *cars, int max) {
         if (!player || !table || slot > 15 || !peek(player + 0x6C, &flags, 1)) continue;
         DWORD v = word(table + 4 + 4 * slot);
         if (!v) continue;
-        Car *c = &cars[n];
-        memset(c, 0, sizeof *c);
-        c->slot = (int)slot;
-        c->local = !(flags & 0x10);
-        c->ai = (flags & 0x08) != 0;
-        if (!peek(player + 0x78, c->name, 32)) c->name[0] = 0;
-        c->name[32] = 0;
-        for (char *ch = c->name; *ch; ch++)
-            if (*ch < 32 || *ch > 126) *ch = '?';
-        if (!peek(v + 0x500, &c->steer, 4) || !peek(v + 0x518, &c->brake, 4) ||
-            !peek(v + 0x538, &c->accel, 4) || !peek(v + 0x67C, &c->state, 4) ||
-            !peek(v + 0x175C, c->pos, 12) || !peek(v + 0x177C, c->rot, 48) ||
-            !peek(v + 0x17BC, c->vel, 12) || !finite3(c->pos) || !finite3(c->vel))
-            continue;
-        if (handling) {
-            DWORD block = handling + HANDLING_STRIDE * slot;
-            BYTE drifting;
-            int car_state = 0;
-            c->car_state = c->car_state2 = -1;
-            if (peek(block + 0xF4C, &c->mph, 4) && peek(block + 0xF58, &c->slip, 4) &&
-                peek(block + 0xF88, &drifting, 1)) {
-                c->drifting = drifting != 0;
-                c->wrecked = peek(block + 0xF60, &car_state, 4) && (car_state == 1 || car_state == 2);
-                c->car_state = car_state;
-                if (!peek(block + 0xF64, &c->car_state2, 4)) c->car_state2 = -1;
-                c->handling = 1;
-            }
-            c->has_box = peek(block + 0xF2C, c->box_min, 12) && peek(block + 0xF3C, c->box_max, 12) &&
-                         finite3(c->box_min) && finite3(c->box_max) &&
-                         c->box_max[0] > c->box_min[0] && c->box_max[2] - c->box_min[2] < 30.0f;
+        if (read_car(&cars[n], v, (int)slot, !(flags & 0x10), (flags & 0x08) != 0, player, handling)) n++;
+    }
+    /* Every car of the race is in the group, also the drone cars of the
+       tutorial and survival, which have no player updater and so no name. */
+    DWORD group_count = word(groups + 4);
+    for (DWORD g = 0; g < group_count && g < 16; g++) {
+        DWORD table = word(groups + 0x20 + 0x20 * g);
+        if (!table) continue;
+        for (DWORD slot = 0; slot < 16 && n < max; slot++) {
+            DWORD v = word(table + 4 + 4 * slot), seen = 0;
+            if (!v) continue;
+            for (int j = 0; j < n; j++)
+                if (cars[j].vehicle == v) seen = 1;
+            if (!seen && read_car(&cars[n], v, (int)slot, 0, 1, 0, handling)) n++;
         }
-        n++;
     }
     return n;
 }
@@ -274,6 +302,10 @@ static float dot3(const float *a, const float *b) { return a[0] * b[0] + a[1] * 
 static float len3(const float *a) { return sqrtf(dot3(a, a)); }
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
+/* The whole HUD fades with the game's letterbox: 1 with no bars, 0 while a
+   cutscene, a wreck's replay or the pause screen has them. */
+static float g_hud_alpha = 1.0f;
+
 /* ---- Batched drawing ----------------------------------------------------- */
 
 typedef struct {
@@ -313,6 +345,10 @@ static void put(int layer, float x, float y, DWORD colour, float u, float v) {
     o->y = y - 0.5f;
     o->z = 0.0f;
     o->rhw = 1.0f;
+    if (g_hud_alpha < 1.0f) {
+        DWORD a = (DWORD)((colour >> 24) * g_hud_alpha);
+        colour = (a << 24) | (colour & 0x00FFFFFFu);
+    }
     o->colour = colour;
     o->u = u;
     o->v = v;
@@ -769,6 +805,52 @@ static float text(float x, float y, float size, DWORD c, const char *s) {
     return x;
 }
 
+/* A fixed cell for each character, so digits changing (a race timer's
+   hundredths) do not shift the rest of the number: the widest digit's cell,
+   the glyph centred in it. */
+static float fixed_advance(float size) {
+    if (!g_font.cell_h) return 0;
+    WORD widest = 0;
+    for (int c = '0'; c <= '9'; c++)
+        if (g_font.advance[c - 32] > widest) widest = g_font.advance[c - 32];
+    return widest * size / g_font.cell_h;
+}
+
+/* Only the digits need a fixed cell: the punctuation (a timer's ':' and '.')
+   is narrow, and a digit-wide cell leaves big gaps around it. */
+static int fixed_cell(char ch) {
+    return ch >= '0' && ch <= '9';
+}
+
+static float fixed_width(float size, const char *s) {
+    float cell = fixed_advance(size), w = 0;
+    for (; *s; s++) {
+        int index = (unsigned char)*s - 32;
+        if (fixed_cell(*s)) w += cell;
+        else if (index >= 0 && index < 95) w += g_font.advance[index] * size / g_font.cell_h;
+    }
+    return w;
+}
+
+static float fixed_text(float x, float y, float size, DWORD c, const char *s) {
+    float cell = fixed_advance(size);
+    for (; *s; s++) {
+        int index = (unsigned char)*s - 32;
+        if (index >= 0 && index < 95) {
+            char one[2] = {*s, 0};
+            float glyph = g_font.advance[index] * size / g_font.cell_h;
+            if (fixed_cell(*s)) {
+                text(x + (cell - glyph) * 0.5f, y, size, c, one);
+                x += cell;
+            } else {
+                text(x, y, size, c, one);
+                x += glyph;
+            }
+        }
+    }
+    return x;
+}
+
 /* Text with a soft halo, like the game's own HUD lettering. */
 static float glow_text(float x, float y, float size, DWORD c, DWORD glow, const char *s) {
     static const float ring[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1},
@@ -793,6 +875,33 @@ static float glow_text(float x, float y, float size, DWORD c, DWORD glow, const 
 
 #define C_GLOW COL(47, 211, 245, 34)
 #define C_GLOW_RED COL(240, 48, 60, 44)
+#define C_AI COL(156, 163, 175, 255)
+#define C_PLAYER COL(244, 114, 182, 255)
+/* Drones (the unnamed cars of the tutorial and survival) are hazard yellow
+   with a black rim on the map, so they read as active and separate from the
+   named AI's cyan in the standings. */
+#define C_DRONE COL(250, 204, 21, 255)
+#define C_EDGE COL(17, 24, 39, 255) /* black rim under every car marker and box */
+
+/* The marker colour for a car: drones are the unnamed group cars, hazard
+   yellow; only a wreck fades a car out, through faded(). */
+static DWORD car_colour(const Car *c) {
+    if (!c->name[0]) return C_DRONE;
+    return c->ai ? C_AI : C_PLAYER;
+}
+
+/* The standings and progress bar keep the named AI cyan, as they were; the
+   map markers use the dimmer grey. */
+static DWORD car_list_colour(const Car *c) {
+    if (!c->name[0]) return C_DRONE;
+    return c->ai ? C_LABEL : C_PLAYER;
+}
+
+/* A car's map hexagon: a black rim makes every marker stand out. */
+static void car_marker(int layer, float x, float y, float r, float edge, const Car *c, int slot) {
+    hexagon(layer, x, y, r + edge, faded(C_EDGE, slot));
+    hexagon(layer, x, y, r, faded(car_colour(c), slot));
+}
 
 /* A ring segment between radii r0 and r1, angles a0 to a1 (radians, screen
    space: 0 to the right, growing clockwise). */
@@ -1238,6 +1347,25 @@ static void read_track_graph(void) {
 
 }
 
+/* The tutorial keeps its drone cars below the track while it stages or
+   respots them; drawing those makes them blink in and out under the road.
+   An unnamed car this far below the nearest track node is hidden.  The node
+   search is wide: the tutorial's staged drones can be 35 m from the nearest
+   node in xz while still being under the road. */
+#define UNDER_TRACK 20.0f
+#define UNDER_TRACK_RANGE 100.0f
+static int under_track(const Car *c) {
+    if (!g_track.from_game || g_track.n == 0) return 0;
+    float best = 1e30f, y = 0;
+    for (int i = 0; i < g_track.n; i++) {
+        float dx = c->pos[0] - g_track.centre[i][0];
+        float dz = c->pos[2] - g_track.centre[i][2];
+        float d = dx * dx + dz * dz;
+        if (d < best) best = d, y = g_track.centre[i][1];
+    }
+    return best < UNDER_TRACK_RANGE * UNDER_TRACK_RANGE && c->pos[1] < y - UNDER_TRACK;
+}
+
 /* ---- The map's virtual camera ------------------------------------------- */
 
 #define NEAR_Z 0.3f
@@ -1316,12 +1444,8 @@ static void world_quad(const View *v, const float *p0, const float *p1, const fl
     world_poly(v, p, 4, c);
 }
 
-/* How the camera's two angles (+0x470, +0x474) become the field of view. */
-static int g_fov_mode = 1; /* checked: angle 1 is the vertical field of view */
-static const char *const g_fov_names[] = {
-    "vfov = angle 2", "vfov = angle 1", "hfov = angle 1", "hfov = angle 2"};
-
-/* The game camera's own projection, into a w x h rectangle at (x, y). */
+/* The game camera's own projection, into a w x h rectangle at (x, y).  Its
+   angle 1 (+0x470) is the vertical field of view. */
 static void camera_view(View *v, float cam[4][4], float x, float y, float w, float h) {
     for (int k = 0; k < 3; k++) {
         v->eye[k] = cam[0][k];
@@ -1329,15 +1453,9 @@ static void camera_view(View *v, float cam[4][4], float x, float y, float w, flo
         v->up[k] = cam[2][k];
         v->dir[k] = cam[3][k];
     }
-    float a1 = g_cam_angles[0], a2 = g_cam_angles[1];
+    float a1 = g_cam_angles[0];
     if (!(a1 > 0.1f && a1 < 3.0f)) a1 = 1.221f;
-    if (!(a2 > 0.1f && a2 < 3.0f)) a2 = 0.916f;
-    switch (g_fov_mode) {
-    case 0: v->f = h * 0.5f / tanf(a2 * 0.5f); break;
-    case 1: v->f = h * 0.5f / tanf(a1 * 0.5f); break;
-    case 2: v->f = w * 0.5f / tanf(a1 * 0.5f); break;
-    default: v->f = w * 0.5f / tanf(a2 * 0.5f); break;
-    }
+    v->f = h * 0.5f / tanf(a1 * 0.5f);
     v->cx = x + w * 0.5f;
     v->cy = y + h * 0.5f;
     v->far_z = 1000.0f;
@@ -1468,6 +1586,59 @@ static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int ou
     }
 }
 
+/* Sentinel for the early tutorial: log every drone marker (or debug box)
+   drawn while the player is still on the first lap, with enough detail to
+   tell where it came from. One line per drone slot per race. */
+static int g_sentinel_lap = -1;
+static float g_sentinel_time;
+static BYTE g_sentinel_seen[16];
+
+static void sentinel_lap(int lap, float time) {
+    if (lap < 0) return;
+    if (lap != g_sentinel_lap) {
+        if (g_sentinel_lap == 0) {
+            int seen = 0;
+            for (int i = 0; i < 16; i++) seen += g_sentinel_seen[i] != 0;
+            say("sentinel: lap 1 ended; %d drone slot%s seen before it", seen, seen == 1 ? "" : "s");
+        }
+        if (lap == 0) {
+            memset(g_sentinel_seen, 0, sizeof g_sentinel_seen);
+            say("sentinel: watching lap 1 for drone cars");
+        }
+        g_sentinel_lap = lap;
+    }
+    g_sentinel_time = time;
+}
+
+static void sentinel_drone(const Car *c, const Car *you, const char *where, float sx, float sy) {
+    if (g_sentinel_lap != 0 || c == you || c->name[0]) return;
+    int slot = c->slot;
+    if (slot < 0 || slot >= 16 || g_sentinel_seen[slot]) return;
+    g_sentinel_seen[slot] = 1;
+    int node = -1;
+    float best = 0, node_y = c->pos[1];
+    for (int i = 0; i < g_track.n; i++) {
+        float dx = c->pos[0] - g_track.centre[i][0];
+        float dz = c->pos[2] - g_track.centre[i][2];
+        float d = dx * dx + dz * dz;
+        if (node < 0 || d < best) node = i, best = d, node_y = g_track.centre[i][1];
+    }
+    float px = c->pos[0] - you->pos[0], pz = c->pos[2] - you->pos[2];
+    if (node >= 0)
+        say("sentinel: drone slot %d visible on the %s before the end of lap 1: lap %d, %.2f s, "
+            "pos (%.1f %.1f %.1f), %.1f m from you, node %d y %.1f (diff %.1f), %.1f m xz, "
+            "state 0x%lx%s, %.0f mph, marker (%.0f %.0f)", slot, where, g_sentinel_lap + 1,
+            g_sentinel_time, c->pos[0], c->pos[1], c->pos[2], sqrtf(px * px + pz * pz), node,
+            node_y, node_y - c->pos[1], sqrtf(best), (unsigned long)c->state,
+            c->wrecked ? " wrecked" : "", c->mph, sx, sy);
+    else
+        say("sentinel: drone slot %d visible on the %s before the end of lap 1: lap %d, %.2f s, "
+            "pos (%.1f %.1f %.1f), %.1f m from you, no track nodes, state 0x%lx%s, %.0f mph, "
+            "marker (%.0f %.0f)", slot, where, g_sentinel_lap + 1, g_sentinel_time, c->pos[0],
+            c->pos[1], c->pos[2], sqrtf(px * px + pz * pz), (unsigned long)c->state,
+            c->wrecked ? " wrecked" : "", c->mph, sx, sy);
+}
+
 /* ---- Map: a zoomed-out chase view of the road around you --------------- */
 
 static const float g_zooms[] = {60.0f, 150.0f, 300.0f, 600.0f, 1200.0f}; /* metres of road in view */
@@ -1558,10 +1729,13 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         to_view(&v, c->pos, o);
         if (o[2] < NEAR_Z || o[2] > v.far_z) continue;
         to_screen(&v, o, s2);
-        DWORD colour = c->ai ? COL(156, 163, 175, 255) : COL(244, 114, 182, 255);
+        DWORD colour = car_colour(c);
         float r = 7 * ui;
-        hexagon(L_MAP, s2[0], s2[1], r, faded(colour, c->slot));
-        if (g_debug) label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
+        if (!c->name[0] && s2[0] + r >= g_map_rect.left && s2[0] - r <= g_map_rect.right &&
+            s2[1] + r >= g_map_rect.top && s2[1] - r <= g_map_rect.bottom)
+            sentinel_drone(c, you, "map", s2[0], s2[1]);
+        car_marker(L_MAP, s2[0], s2[1], r, 1.5f * ui, c, c->slot);
+        if (g_debug && c->name[0]) label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
     }
 
     /* You: a chevron on the road, pointing along your nose, its wings along
@@ -1576,16 +1750,23 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         br[k] = you->pos[k] - nose * L * 0.7f - side * L * 0.75f;
         notch[k] = you->pos[k] - nose * L * 0.3f;
     }
-    DWORD me = faded(you->drifting ? C_DRIFT : C_WHITE, you->slot);
+    /* The same black rim as the other cars' markers. */
+    float Lo = L * 1.35f, otip[3], obl[3], obr[3], onotch[3];
+    for (int k = 0; k < 3; k++) {
+        float nose = you->rot[2][k], side = you->rot[0][k];
+        otip[k] = you->pos[k] + nose * Lo;
+        obl[k] = you->pos[k] - nose * Lo * 0.7f + side * Lo * 0.75f;
+        obr[k] = you->pos[k] - nose * Lo * 0.7f - side * Lo * 0.75f;
+        onotch[k] = you->pos[k] - nose * Lo * 0.3f;
+    }
+    DWORD me = faded(C_WHITE, you->slot);
+    const float *o1[3] = {otip, obl, onotch}, *o2[3] = {otip, onotch, obr};
+    world_poly(&v, o1, 3, C_EDGE);
+    world_poly(&v, o2, 3, C_EDGE);
     const float *t1[3] = {tip, bl, notch}, *t2[3] = {tip, notch, br};
     world_poly(&v, t1, 3, me);
     world_poly(&v, t2, 3, me);
 
-    if (g_debug) {
-        char buf[64];
-        snprintf(buf, sizeof buf, "%.0f m (F9)   %s (F11)", span, g_fov_names[g_fov_mode]);
-        text(px + 10 * ui, py + 8 * ui, 20 * ui, C_DIM, buf);
-    }
 }
 
 /* Text is not clipped by the scissor, so labels outside the view are skipped. */
@@ -1631,25 +1812,33 @@ static void draw_world(const View *pv, float ui, const Car *cars, int count, con
         to_view(&v, c->pos, o);
         if (o[2] < NEAR_Z || o[2] > v.far_z) continue;
         to_screen(&v, o, s);
-        DWORD colour = c->ai ? COL(156, 163, 175, 255) : COL(244, 114, 182, 255);
+        DWORD colour = car_colour(c);
         float r = 6 * ui;
+        if (!c->name[0] && s[0] >= g_label_bounds.left && s[0] <= g_label_bounds.right &&
+            s[1] >= g_label_bounds.top && s[1] <= g_label_bounds.bottom)
+            sentinel_drone(c, you, "debug view", s[0], s[1]);
         if (c->has_box) {
+            world_box(&v, c, 4 * ui, C_EDGE, C_EDGE);
             world_box(&v, c, 2 * ui, colour, COL(34, 197, 94, 255));
             float top[3] = {c->pos[0] + c->rot[1][0] * c->box_max[1], c->pos[1] + c->rot[1][1] * c->box_max[1],
                             c->pos[2] + c->rot[1][2] * c->box_max[1]};
             to_view(&v, top, o);
             if (o[2] > NEAR_Z) to_screen(&v, o, s);
         } else {
+            float e = 1.5f * ui, rim[8] = {s[0], s[1] - r - e, s[0] + r + e, s[1],
+                                            s[0], s[1] + r + e, s[0] - r - e, s[1]};
+            quad(g_world_layer, rim, faded(C_EDGE, c->slot));
             float xy[8] = {s[0], s[1] - r, s[0] + r, s[1], s[0], s[1] + r, s[0] - r, s[1]};
             quad(g_world_layer, xy, colour);
         }
-        label(s[0], s[1] - r - 20 * ui, ui, colour, c->name);
+        if (c->name[0]) label(s[0], s[1] - r - 20 * ui, ui, colour, c->name);
     }
 
     /* You: your car's box */
-    if (you->has_box)
-        world_box(&v, you, 2 * ui, you->drifting ? COL(251, 146, 60, 255) : COL(255, 255, 255, 230),
-                  COL(34, 197, 94, 255));
+    if (you->has_box) {
+        world_box(&v, you, 4 * ui, C_EDGE, C_EDGE);
+        world_box(&v, you, 2 * ui, COL(255, 255, 255, 230), COL(34, 197, 94, 255));
+    }
     float o[3], s[2];
     to_view(&v, you->pos, o);
     if (o[2] > NEAR_Z) {
@@ -1697,14 +1886,17 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
     if (mine && mine->laps >= 0) {
         int lap = mine->laps + 1;
         if (mine->total_laps > 0 && lap > mine->total_laps) lap = mine->total_laps;
-        float after = text(x, y, 40 * ui, C_ACCENT, "LAP ");
+        /* Like the game's own place and lap HUD: white words, red number. */
+        float after = text(x, y, 40 * ui, C_WHITE, "LAP ");
         snprintf(buf, sizeof buf, "%d", lap);
-        after = text(after, y, 40 * ui, C_WHITE, buf);
-        snprintf(buf, sizeof buf, "/%d", mine->total_laps);
-        text(after, y, 40 * ui, C_LABEL, buf);
+        after = text(after, y, 40 * ui, C_RED, buf);
+        if (mine->total_laps > 0) {
+            snprintf(buf, sizeof buf, "/%d", mine->total_laps);
+            text(after, y, 40 * ui, C_WHITE, buf);
+        }
         int t = (int)(mine->time * 100.0f);
         snprintf(buf, sizeof buf, "%d:%02d.%02d", t / 6000, t / 100 % 60, t % 100);
-        text(px + pw - pad - text_width(30 * ui, buf), y + 8 * ui, 30 * ui, C_WHITE, buf);
+        fixed_text(px + pw - pad - fixed_width(30 * ui, buf), y + 8 * ui, 30 * ui, C_WHITE, buf);
     }
     y += 48 * ui;
 
@@ -1720,7 +1912,8 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
             const Car *c = NULL;
             for (int j = 0; j < count; j++)
                 if (cars[j].slot == i) c = &cars[j];
-            DWORD colour = is_you ? C_ACCENT : c && !c->ai ? COL(244, 114, 182, 255) : C_LABEL;
+            DWORD colour = is_you ? C_ACCENT : c ? car_list_colour(c) : C_LABEL;
+            hexagon(L_FG, cx, cy, r + 1.2f * ui, faded(C_EDGE, i));
             hexagon(L_FG, cx, cy, r, faded(colour, i));
         }
     y += 30 * ui;
@@ -1731,11 +1924,11 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
         const Car *c = NULL;
         for (int j = 0; j < count; j++)
             if (cars[j].slot == i) c = &cars[j];
-        DWORD colour = is_you ? C_WHITE : c && !c->ai ? COL(244, 114, 182, 255) : C_LABEL;
+        DWORD colour = is_you ? C_WHITE : c ? car_list_colour(c) : C_LABEL;
         if (is_you) rect(L_FG, px + 4 * ui, y - 1 * ui, pw - 8 * ui, line_h, COL(47, 211, 245, 45));
         snprintf(buf, sizeof buf, "%d", k + 1);
         text(x, y, 26 * ui, is_you ? C_RED : C_WHITE, buf);
-        float after = text(x + text_width(26 * ui, buf), y + 5 * ui, 16 * ui, is_you ? C_RED : C_DIM,
+        float after = text(x + text_width(26 * ui, buf), y + 5 * ui, 16 * ui, is_you ? C_WHITE : C_DIM,
                            ordinal(k + 1) + strlen(buf));
         (void)after;
         text(x + 52 * ui, y, 26 * ui, colour, c && c->name[0] ? c->name : "?");
@@ -2042,10 +2235,27 @@ static void build(float W, float H) {
     float ui = H / 1080.0f * 0.75f; /* a bit smaller than 1:1 at 1080p */
     Car cars[16];
     int count = read_cars(cars, 16);
+    /* The tutorial's staged drone cars sit below the track until they are
+       respotted: leave them out, so they do not blink under the road. */
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        int is_you = cars[i].local && !cars[i].ai;
+        if (!is_you && !cars[i].name[0] && under_track(&cars[i])) continue;
+        cars[kept++] = cars[i];
+    }
+    count = kept;
     const Car *you = NULL;
     for (int i = 0; i < count; i++)
         if (cars[i].local && !cars[i].ai) you = &cars[i];
     if (!race_running(you)) return;
+    { /* Sentinel: arm on lap 1, report any drone marker before its end. */
+        Progress progress[16];
+        int n = read_progress(progress, 16);
+        if (you && you->slot < n && progress[you->slot].laps >= 0)
+            sentinel_lap(progress[you->slot].laps, progress[you->slot].time);
+        else
+            sentinel_lap(-1, 0);
+    }
     /* Your car's state words as they change, to learn what a wreck that the
        overlay misses (a survival bomb, say) looks like. */
     {
@@ -2072,6 +2282,8 @@ static void build(float W, float H) {
         if (g_car_alpha[slot] <= 0) g_car_alpha[slot] = target; /* first seen */
         g_car_alpha[slot] += (target - g_car_alpha[slot]) * 0.12f;
     }
+    /* The letterbox has faded the whole HUD out: nothing to build. */
+    if (g_hud_alpha <= 0.002f) return;
 
     float margin = 24 * ui, mw = 440 * ui, mh = 300 * ui, gauge = 400 * ui;
     g_world_layer = L_MAP;
@@ -2137,6 +2349,10 @@ static void hook_reset_slot(void **vtable);
 static IDirect3DTexture9 *g_map_rt;
 static int g_map_rt_w, g_map_rt_h, g_map_offscreen;
 static volatile LONG g_release_rt;
+/* A small copy of the frame, read to find the game's letterbox bars. */
+static IDirect3DSurface9 *g_lb_rt, *g_lb_sys;
+static int g_lb_format;
+static float g_letterbox; /* smoothed top bar, as a fraction of the height */
 /* Set when unloading: the next frame releases the font's texture too. The
    static CRT allocates from the game's own heap and D3D's managed textures
    keep a copy in its address space, so whatever is left on unloading stays
@@ -2146,6 +2362,9 @@ static volatile LONG g_release_all;
 static void release_map_rt(void) {
     if (g_map_rt) IDirect3DTexture9_Release(g_map_rt);
     g_map_rt = NULL;
+    if (g_lb_rt) IDirect3DSurface9_Release(g_lb_rt);
+    if (g_lb_sys) IDirect3DSurface9_Release(g_lb_sys);
+    g_lb_rt = g_lb_sys = NULL;
 }
 
 static void flush(IDirect3DDevice9 *d, int layer, int textured) {
@@ -2384,6 +2603,76 @@ static void capture(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer, const D3
     if (resolved) IDirect3DSurface9_Release(resolved);
 }
 
+/* The game's cinematic letterbox: the black bars across the top and bottom
+   of the frame (the intro, wreck replays, takedowns and the pause screen all
+   get them).  A tiny copy of the frame finds the bar's height; the HUD fades
+   with it, so it no longer pops in and out as the bars animate. */
+#define LB_W 320
+#define LB_H 180
+static void sample_letterbox(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer,
+                             const D3DSURFACE_DESC *desc) {
+    static int complained, tick;
+    if (desc->Format != D3DFMT_X8R8G8B8 && desc->Format != D3DFMT_A8R8G8B8) return;
+    if (tick++ & 1) return; /* a readback every other frame is plenty */
+    if (g_lb_rt && g_lb_format != desc->Format) release_map_rt();
+    if (!g_lb_rt) {
+        if (FAILED(IDirect3DDevice9_CreateRenderTarget(d, LB_W, LB_H, desc->Format,
+                                                       D3DMULTISAMPLE_NONE, 0, FALSE, &g_lb_rt, NULL)) ||
+            !g_lb_rt) {
+            g_lb_rt = NULL;
+            if (!complained++) say("letterbox: render target failed");
+            return;
+        }
+        if (FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(d, LB_W, LB_H, desc->Format,
+                                                                D3DPOOL_SYSTEMMEM, &g_lb_sys, NULL)) ||
+            !g_lb_sys) {
+            g_lb_sys = NULL;
+            IDirect3DSurface9_Release(g_lb_rt);
+            g_lb_rt = NULL;
+            if (!complained++) say("letterbox: readback surface failed");
+            return;
+        }
+        g_lb_format = desc->Format;
+    }
+    if (FAILED(IDirect3DDevice9_StretchRect(d, backbuffer, NULL, g_lb_rt, NULL, D3DTEXF_POINT))) {
+        if (!complained++) say("letterbox: could not stretch the frame");
+        return;
+    }
+    if (FAILED(IDirect3DDevice9_GetRenderTargetData(d, g_lb_rt, g_lb_sys))) {
+        if (!complained++) say("letterbox: could not read the frame");
+        return;
+    }
+    D3DLOCKED_RECT locked;
+    if (FAILED(IDirect3DSurface9_LockRect(g_lb_sys, &locked, NULL, D3DLOCK_READONLY))) return;
+    int top = 0, bottom = 0;
+    BYTE *base = (BYTE *)locked.pBits;
+    for (int y = 0; y < LB_H / 2; y++) {
+        int dark = 1;
+        for (int c = 1; c <= 8; c++) {
+            DWORD p = *(DWORD *)(base + y * locked.Pitch + (c * LB_W / 9) * 4);
+            int r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+            if (r > 12 || g > 12 || b > 12) { dark = 0; break; }
+        }
+        if (!dark) break;
+        top++;
+    }
+    for (int y = LB_H - 1; y >= LB_H / 2; y--) {
+        int dark = 1;
+        for (int c = 1; c <= 8; c++) {
+            DWORD p = *(DWORD *)(base + y * locked.Pitch + (c * LB_W / 9) * 4);
+            int r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+            if (r > 12 || g > 12 || b > 12) { dark = 0; break; }
+        }
+        if (!dark) break;
+        bottom++;
+    }
+    IDirect3DSurface9_UnlockRect(g_lb_sys);
+    int bar = top > bottom ? top : bottom;
+    float frac = (float)bar / LB_H;
+    g_letterbox += (frac - g_letterbox) * 0.35f;
+    g_hud_alpha = 1.0f - clampf((g_letterbox - 0.015f) / 0.06f, 0.0f, 1.0f);
+}
+
 static void overlay(IDirect3DDevice9 *d) {
     if (game_has_focus()) {
         if (key_pressed(VK_F8)) g_visible = !g_visible;
@@ -2395,7 +2684,6 @@ static void overlay(IDirect3DDevice9 *d) {
         }
         if (key_pressed(VK_F9)) g_zoom = (g_zoom + 1) % 5;
         if (key_pressed(VK_F10)) g_debug = !g_debug;
-        if (g_debug && key_pressed(VK_F11)) g_fov_mode = (g_fov_mode + 1) % 4;
     }
     if (!g_visible) return;
 
@@ -2414,6 +2702,7 @@ static void overlay(IDirect3DDevice9 *d) {
     if (g_frames % 30 == 1) read_settings();
     if (g_frames % 60 == 1) read_track_graph();
     ensure_texture(d);
+    sample_letterbox(d, backbuffer, &desc);
     build((float)desc.Width, (float)desc.Height);
 
     IDirect3DStateBlock9 *saved = NULL;
@@ -2713,52 +3002,186 @@ static DWORD WINAPI install(LPVOID unused) {
     return 0;
 }
 
-/* One overlay per game: the same build may be loaded as dinput8.dll and as
-   an .asi (an ASI loader) at once; the second only forwards DirectInput. */
-static HANDLE g_instance_mutex;
+/* ---- One overlay per process ---------------------------------------------
+
+   Release builds keep the original rule: one named mutex, and a second copy
+   (dinput8.dll plus an .asi loader, say) only forwards and never draws.
+
+   Development builds (OVERLAY_DEV, the injected overlay.dll) use a named
+   semaphore as the active-instance token.  A new injection signals the
+   running copy's stop event; that copy unloads itself and releases the
+   semaphore, and the new one takes over.  An installed release copy still
+   prevents a dev injection from running. */
+
+static HANDLE g_instance_mutex; /* release build */
+#ifdef OVERLAY_DEV
+static HANDLE g_dev_sem;
+static HANDLE g_dev_stop;
+static int g_dev_owned;
+static int g_dev_active;
+#endif
+
+static void overlay_dir(HINSTANCE instance) {
+    g_module = instance;
+    DisableThreadLibraryCalls(instance);
+    GetModuleFileNameA(instance, g_dir, MAX_PATH);
+    char *slash = strrchr(g_dir, '\\');
+    if (slash) *slash = 0;
+}
+
+static void overlay_start(void) {
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s\\overlay.log", g_dir);
+    g_log = fopen(path, "a");
+    say("loaded into pid %lu", GetCurrentProcessId());
+    HANDLE thread = CreateThread(NULL, 0, install, NULL, 0, NULL);
+    if (thread) CloseHandle(thread);
+}
+
+static void overlay_cleanup(void) {
+    /* FreeLibrary (eject.exe): restore Present and let calls in flight leave. */
+    g_release_rt = 1; /* the next frame releases the map's render target */
+    g_release_all = 1; /* and the font's texture */
+    for (int i = 0; i < 100 && (g_map_rt || g_texture); i++) Sleep(10);
+    if (g_map_rt) say("map render target not released (no frame drawn): a Reset will fail");
+    g_unloading = 1;
+    unhook();
+    for (int i = 0; i < 400 && g_inflight; i++) Sleep(5);
+    Sleep(50);
+    /* the heap memory, which the game's process keeps otherwise */
+    for (int i = 0; i < L_COUNT; i++) {
+        free(g_layers[i].v);
+        g_layers[i].v = NULL;
+        g_layers[i].n = g_layers[i].cap = 0;
+    }
+    if (g_game_atlas.alpha) free(g_game_atlas.alpha);
+    g_game_atlas.alpha = NULL;
+    say("unloaded (%ld frames drawn)", g_frames);
+    if (g_log) fclose(g_log);
+    g_log = NULL;
+}
+
+#ifdef OVERLAY_DEV
+static void dev_name(char *buf, size_t size, const char *kind) {
+    snprintf(buf, size, "Local\\splitsecpclive-overlay-%s-%lu", kind, GetCurrentProcessId());
+}
+
+static DWORD WINAPI dev_stop_thread(LPVOID unused) {
+    (void)unused;
+    char name[80];
+    dev_name(name, sizeof name, "stop");
+    HANDLE event = OpenEventA(SYNCHRONIZE, FALSE, name);
+    if (!event) return 0;
+    WaitForSingleObject(event, INFINITE);
+    CloseHandle(event);
+    g_unloading = 1;
+    FreeLibraryAndExitThread(g_module, 0);
+}
+
+static DWORD WINAPI dev_takeover(LPVOID unused) {
+    (void)unused;
+    char name[80];
+    dev_name(name, sizeof name, "stop");
+    HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, name);
+    if (!event) {
+        say("dev: the running copy has no stop event; not replacing it");
+        if (g_dev_sem) CloseHandle(g_dev_sem);
+        g_dev_sem = NULL;
+        FreeLibraryAndExitThread(g_module, 0);
+    }
+    SetEvent(event);
+    CloseHandle(event);
+    DWORD wait = WaitForSingleObject(g_dev_sem, 15000);
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+        say("dev: the running copy did not release the overlay (wait %lu)", (unsigned long)wait);
+        if (g_dev_sem) CloseHandle(g_dev_sem);
+        g_dev_sem = NULL;
+        FreeLibraryAndExitThread(g_module, 0);
+    }
+    g_dev_owned = 1;
+    g_dev_active = 1;
+    g_dev_stop = CreateEventA(NULL, FALSE, FALSE, name);
+    if (g_dev_stop) {
+        HANDLE thread = CreateThread(NULL, 0, dev_stop_thread, NULL, 0, NULL);
+        if (thread) CloseHandle(thread);
+    }
+    overlay_start();
+    say("dev: replaced the injected overlay");
+    return 0;
+}
+#endif
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
-        g_module = instance;
-        DisableThreadLibraryCalls(instance);
-        char name[64];
-        snprintf(name, sizeof name, "Local\\splitsecpclive-overlay-%lu", GetCurrentProcessId());
+#ifdef OVERLAY_DEV
+        char name[80];
+        overlay_dir(instance);
+        /* An installed release copy must not be displaced by an injection. */
+        dev_name(name, sizeof name, "release");
+        HANDLE release = OpenMutexA(SYNCHRONIZE, FALSE, name);
+        if (!release) {
+            snprintf(name, sizeof name, "Local\\splitsecpclive-overlay-%lu", GetCurrentProcessId());
+            release = OpenMutexA(SYNCHRONIZE, FALSE, name); /* build before this one */
+        }
+        if (release) {
+            CloseHandle(release);
+            return TRUE;
+        }
+        dev_name(name, sizeof name, "dev");
+        g_dev_sem = CreateSemaphoreA(NULL, 1, 1, name);
+        if (!g_dev_sem) return TRUE;
+        if (WaitForSingleObject(g_dev_sem, 0) == WAIT_OBJECT_0) {
+            g_dev_owned = 1;
+            g_dev_active = 1;
+            dev_name(name, sizeof name, "stop");
+            g_dev_stop = CreateEventA(NULL, FALSE, FALSE, name);
+            if (g_dev_stop) {
+                HANDLE thread = CreateThread(NULL, 0, dev_stop_thread, NULL, 0, NULL);
+                if (thread) CloseHandle(thread);
+            }
+            overlay_start();
+        } else {
+            /* Another dev copy owns the semaphore: replace it. */
+            HANDLE thread = CreateThread(NULL, 0, dev_takeover, NULL, 0, NULL);
+            if (thread) CloseHandle(thread);
+            else {
+                CloseHandle(g_dev_sem);
+                g_dev_sem = NULL;
+            }
+        }
+#else
+        char name[80];
+        overlay_dir(instance);
+        snprintf(name, sizeof name, "Local\\splitsecpclive-overlay-release-%lu", GetCurrentProcessId());
         g_instance_mutex = CreateMutexA(NULL, FALSE, name);
         if (!g_instance_mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
             if (g_instance_mutex) CloseHandle(g_instance_mutex);
             g_instance_mutex = NULL;
             return TRUE; /* another copy draws the overlay */
         }
-        GetModuleFileNameA(instance, g_dir, MAX_PATH);
-        char *slash = strrchr(g_dir, '\\');
-        if (slash) *slash = 0;
-        char path[MAX_PATH];
-        snprintf(path, sizeof path, "%s\\overlay.log", g_dir);
-        g_log = fopen(path, "a");
-        say("loaded into pid %lu", GetCurrentProcessId());
-        HANDLE thread = CreateThread(NULL, 0, install, NULL, 0, NULL);
-        if (thread) CloseHandle(thread);
-    } else if (reason == DLL_PROCESS_DETACH && reserved == NULL && g_instance_mutex) {
-        /* FreeLibrary (eject.exe): restore Present and let calls in flight leave. */
-        g_release_rt = 1; /* the next frame releases the map's render target */
-        g_release_all = 1; /* and the font's texture */
-        for (int i = 0; i < 100 && (g_map_rt || g_texture); i++) Sleep(10);
-        if (g_map_rt) say("map render target not released (no frame drawn): a Reset will fail");
-        g_unloading = 1;
-        unhook();
-        for (int i = 0; i < 400 && g_inflight; i++) Sleep(5);
-        Sleep(50);
-        /* the heap memory, which the game's process keeps otherwise */
-        for (int i = 0; i < L_COUNT; i++) {
-            free(g_layers[i].v);
-            g_layers[i].v = NULL;
-            g_layers[i].n = g_layers[i].cap = 0;
+        overlay_start();
+#endif
+    } else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
+#ifdef OVERLAY_DEV
+        if (g_dev_active) {
+            overlay_cleanup();
+            g_dev_active = 0;
         }
-        if (g_game_atlas.alpha) free(g_game_atlas.alpha);
-        g_game_atlas.alpha = NULL;
-        say("unloaded (%ld frames drawn)", g_frames);
-        if (g_log) fclose(g_log);
-        CloseHandle(g_instance_mutex);
+        if (g_dev_stop) CloseHandle(g_dev_stop);
+        g_dev_stop = NULL;
+        if (g_dev_sem) {
+            if (g_dev_owned) ReleaseSemaphore(g_dev_sem, 1, NULL);
+            CloseHandle(g_dev_sem);
+            g_dev_sem = NULL;
+            g_dev_owned = 0;
+        }
+#else
+        if (g_instance_mutex) {
+            overlay_cleanup();
+            CloseHandle(g_instance_mutex);
+            g_instance_mutex = NULL;
+        }
+#endif
     }
     return TRUE;
 }

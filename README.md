@@ -48,7 +48,10 @@ running. It hides in menus and while loading (the race's frame counter
 stops), in the pause menu (the byte at `0xD8B104`; online the race goes on
 behind it) and on the results screen (you have finished: your laps reach
 the race's lap count, taken from any car with a valid one, as the local
-player's own can read `0xDEADBEEF`):
+player's own can read `0xDEADBEEF`). It also fades out with the game's
+letterbox bars (the intro, a wreck's replay, a takedown's replay and the
+pause screen): a small copy of the frame finds the bars, and the HUD's
+opacity follows them, so it does not pop in and out as they animate.
 
 - **Top left: the race.** Lap (laps completed + 1, of the lap count at
   `cLaps+0x8C`; both match the game's own HUD), race time, a bar with
@@ -60,7 +63,10 @@ player's own can read `0xDEADBEEF`):
   towards its sides: the road from the game's own AI track graph (its nodes,
   their headings and widths, joined by smooth curves; only the sections open
   now; one that opened and closed again in this race, such as a shortcut,
-  stays in grey), the other cars as hexagons (grey AI, pink players) and you as a chevron;
+  stays in grey), the other cars as hexagons (grey AI, pink players and
+  yellow unnamed drone cars in the tutorial and survival; every marker has a
+  black rim, and so does your chevron; staged drones below the track are
+  hidden until they are placed on it), and you as a chevron;
   a wrecked car fades out until it respawns, here and on the lap bar.
 - **Bottom right: a rev gauge** in the style of the game's power bar:
   engine RPM as glowing radial stripes with rounded corners, cyan up to the
@@ -73,8 +79,12 @@ player's own can read `0xDEADBEEF`):
   and the map appear at the start (a car's race timer running: the intro and
   its countdown play letterboxed until then) and hide while you are wrecked
   (handling block `+0xF60` is 2, from the crash through its replay to the
-  respawn, or 1 after a survival bomb) or the game cuts away, as for an instant replay of a takedown (its
-  camera more than 25 m from your car; driving, it stays within about 8 m).
+  respawn, or 1 after a survival bomb; the vehicle state `+0x67C` also leaves
+  0x1D, the state it drives and sends updates in, through the crash
+  cinematic) or the game cuts away, as for an instant replay of a takedown
+  (its camera more than 25 m from your car; driving, it stays within about
+  8 m). The letterbox fade above covers these too, so the HUD follows the
+  bars instead of hiding in one step.
   The standings hide in those replays too. The game's
   power bar already shows drifts, so the gauge does not. Gear and RPM
   are the engine sound's own (the server repository's `docs/game-internals.md`, "Gear and engine
@@ -92,11 +102,12 @@ repository's `docs/game-internals.md` (github.com/splitsecpclive/server).
 
 Needs Visual Studio with the C++ tools (any recent one; `build.cmd` finds it
 with `vswhere`, or set `VSDEVCMD` to its `VsDevCmd.bat`). The game, and so the
-DLL, is 32-bit. `build.cmd` writes `build\x86\dinput8.dll` (for players),
-the same DLL as `overlay.dll` (to inject while developing) and `eject.exe`.
-Pushes to `main` are built by GitHub Actions; release-please keeps a release
-pull request from the Conventional Commits, and merging it publishes a release
-with the zip.
+DLL, is 32-bit. `build.cmd` writes `build\x86\dinput8.dll` and
+`build\x86\splitsecpclive-overlay.asi` (the release builds for players) and
+`build\x86\overlay.dll`, a development build that can replace a running
+injected copy. `eject.exe` is built too. Pushes to `main` are built by GitHub
+Actions; release-please keeps a release pull request from the Conventional
+Commits, and merging it publishes a release with the zip.
 
 For development, an `overlay-track.bin` next to the DLL replaces the game's
 track graph on the map with the website's Downtown reconstruction (the road
@@ -108,19 +119,27 @@ edges from where cars drove; a live map from the server is planned instead).
 python make_data.py build\x86 --server ../server --web ../web
 ```
 
-To try a build without restarting the game, inject it into the running game
-with the server repository's `mods/telemetry-log` injector:
+To try a build without restarting the game, inject the development
+`overlay.dll` into the running game with the server repository's
+`mods/telemetry-log` injector:
 
 ```
-..\server\mods\telemetry-log\build\x86\inject_pid.exe <pid> build\x86\overlay.dll
-build\x86\eject.exe <pid>      unloads it; do this before rebuilding
+set dev=overlay-%RANDOM%.dll
+copy build\x86\overlay.dll build\x86\%dev%
+..\server\mods\telemetry-log\build\x86\inject_pid.exe <pid> build\x86\%dev%
+build\x86\eject.exe <pid>      unloads the running one
 ```
+
+A new development copy from a different path replaces the running one: it
+signals the old copy to unload, waits for it to release the instance, and
+takes over. An installed release `dinput8.dll` or `.asi` still prevents an
+injection. Injecting the same file path again does nothing, because Windows
+returns the already-loaded module; use a fresh copy with a new name, as above.
 
 Keys, while the game has focus: **F7** switches the speed between km/h and
 mph (kept in `overlay.ini` as `units`); **F8** shows or hides the HUD; **F9**
-zooms the map (60, 150, 300, 600, 1200 m of road in view; 300 by default); **F10**
-turns the debug layer on and off; **F11** (debug only) switches how the
-camera's two angles are read as the field of view. It logs to `build\x86\overlay.log`.
+zooms the map (60, 150, 300, 600, 1200 m of road in view; 300 by default);
+**F10** turns the debug layer on and off. It logs to `build\x86\overlay.log`.
 
 Settings, in `build\x86\overlay.ini` (read every 30 frames):
 

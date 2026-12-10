@@ -17,11 +17,14 @@ if errorlevel 1 exit /b 1
 set HERE=%~dp0
 set OUT=%HERE%build\x86
 if not exist "%OUT%" mkdir "%OUT%"
-cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /LD "%HERE%overlay.c" /Fo:"%OUT%\\" /Fe:"%OUT%\overlay.dll" /link /DEF:"%HERE%dinput8.def"
+rem Development build: injected overlay.dll, with live replacement support.
+cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /DOVERLAY_DEV /LD "%HERE%overlay.c" /Fo:"%OUT%\overlay-dev.obj" /Fe:"%OUT%\overlay.dll" /link /DEF:"%HERE%dinput8.def"
 if errorlevel 1 exit /b 1
-copy /y "%OUT%\overlay.dll" "%OUT%\dinput8.dll" >nul
-rem The same code without the DirectInput exports, for an ASI loader
-link /nologo /DLL "%OUT%\overlay.obj" /OUT:"%OUT%\splitsecpclive-overlay.asi" /NOIMPLIB /NOEXP
+rem Release build: dinput8.dll, and the same object without the DirectInput
+rem exports for an ASI loader; neither needs runtime replacement.
+cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /LD "%HERE%overlay.c" /Fo:"%OUT%\overlay-release.obj" /Fe:"%OUT%\dinput8.dll" /link /DEF:"%HERE%dinput8.def"
+if errorlevel 1 exit /b 1
+link /nologo /DLL "%OUT%\overlay-release.obj" /OUT:"%OUT%\splitsecpclive-overlay.asi" /NOIMPLIB /NOEXP
 if errorlevel 1 exit /b 1
 cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS "%HERE%eject.c" /Fo:"%OUT%\\" /Fe:"%OUT%\eject.exe"
 if errorlevel 1 exit /b 1
