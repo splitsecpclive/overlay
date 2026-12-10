@@ -1240,6 +1240,25 @@ static void track_curves(void) {
 }
 
 static void read_track_graph(void) {
+    /* Restarting from the results screen keeps the same graph, so the
+       previous race's opened-then-closed sections (a shortcut in grey) have
+       to be forgotten when the race timer goes back to the start. */
+    {
+        static float last_time;
+        Progress p[16];
+        int np = read_progress(p, 16);
+        float time = 0;
+        for (int i = 0; i < np; i++)
+            if (p[i].laps >= 0 && isfinite(p[i].time) && p[i].time > time) time = p[i].time;
+        if (last_time > 1.0f && time + 0.5f < last_time) {
+            g_sections_count = 0;
+            g_engine_live = 0;
+            memset(g_track_was_open, 0, sizeof g_track_was_open);
+            last_time = time;
+        } else if (time > last_time) {
+            last_time = time;
+        }
+    }
     DWORD nodes = word(TRACK_NODES), links = word(TRACK_LINKS);
     if (!nodes || !links) return;
     static DWORD last_nodes;
@@ -2197,9 +2216,27 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
 }
 
 /* Whether a race is running: the race's frame counter moved in the last
-   0.4 s (it stops in menus, the pause screen and loading), and you have not
-   finished. */
+   second (it stops in menus, the pause screen and loading), and you have not
+   finished. The HUD is built while it runs; the letterbox fade, not this,
+   hides it. */
 #define PAUSE_MENU 0x00D8B104u
+/* 1 while the pause menu is open (online the race goes on behind it, so the
+   frame counter does not stop). Found by pausing in a race, 2026-12-07. */
+static int pause_menu_open(void) {
+    BYTE paused = 0;
+    return peek(PAUSE_MENU, &paused, 1) && paused == 1;
+}
+
+/* Finished: your laps reach the race's lap count (read from your car's slot;
+   the local player's own can read 0xDEADBEEF). The results screen follows. */
+static int race_finished(const Car *you) {
+    if (!you) return 0;
+    Progress progress[16];
+    int n = read_progress(progress, 16);
+    int total = you->slot < n ? progress[you->slot].total_laps : 0;
+    return total > 0 && progress[you->slot].laps >= total;
+}
+
 static int race_running(const Car *you) {
     static DWORD last;
     static ULONGLONG moved;
@@ -2209,24 +2246,56 @@ static int race_running(const Car *you) {
         DWORD race = word(RUN_STATE + 0x10), frame = race ? word(race + 0x1A738) : 0;
         ULONGLONG now = GetTickCount64();
         if (frame != last) moved = now, last = frame;
-        running = frame && now - moved < 400;
-        /* The pause menu: 1 while it is open (online the race goes on
-           behind it, so the frame counter does not stop). Found by
-           pausing in a race, 2026-12-07. */
-        BYTE paused = 0;
-        if (running && peek(PAUSE_MENU, &paused, 1) && paused == 1) running = 0;
-        if (running) {
-            Progress progress[16];
-            int n = read_progress(progress, 16);
-            int total = you->slot < n ? progress[you->slot].total_laps : 0;
-            if (total > 0 && progress[you->slot].laps >= total)
-                running = 0; /* finished: the results screen */
-        }
+        running = frame && now - moved < 1000; /* stopped: loading, the results */
+        /* The pause menu stops the frame counter offline; keep building
+           anyway, so the HUD can fade out as the bars come in. */
+        int paused = pause_menu_open();
+        if (paused) running = 1;
+        if (running && !paused && race_finished(you)) running = 0;
     }
-    if (running != was) say("race %s", running ? "running: HUD on" : "not running: HUD hidden");
+    if (running != was) say("race %s", running ? "running: HUD on" : "stopped: HUD off");
     if (running && !was) want_game_font();
     was = running;
     return running;
+}
+
+/* The game's cinematic letterbox: black bars across the top and bottom of the
+   frame, in the intro and its countdown, a pause, a wreck's replay, an
+   instant replay and on the results screen. They are drawn and animated by
+   the game's UI (Blink/GFx), so there is no game value to read; the bars'
+   state comes from the race's own state in build(), and the HUD's opacity
+   ramps at about their pace (in over about a third of a second, out over
+   about three quarters) instead of hiding in one step. */
+static void fade_hud(int bars) {
+    static ULONGLONG last;
+    static int was = -1;
+    ULONGLONG now = GetTickCount64();
+    float dt = last ? (float)(now - last) / 1000.0f : 0.0f;
+    last = now;
+    if (dt > 0.1f) dt = 0.1f; /* a hitch must not skip the fade */
+    g_hud_alpha = bars ? clampf(g_hud_alpha - dt / 0.30f, 0.0f, 1.0f)
+                       : clampf(g_hud_alpha + dt / 0.75f, 0.0f, 1.0f);
+    if (bars != was) say("letterbox %s: fading the HUD %s", bars ? "in" : "out", bars ? "out" : "in");
+    was = bars;
+}
+
+/* A replay (an instant replay of a takedown, say) films from elsewhere: the
+   camera far from your car. Logged with its distance, to tune. */
+static int camera_away(const Car *you, const float (*cam)[4], int has_camera) {
+    static int away;
+    static float logged_max;
+    if (!you || !has_camera) return 0;
+    float dc = sqrtf((cam[0][0] - you->pos[0]) * (cam[0][0] - you->pos[0]) +
+                     (cam[0][1] - you->pos[1]) * (cam[0][1] - you->pos[1]) +
+                     (cam[0][2] - you->pos[2]) * (cam[0][2] - you->pos[2]));
+    int now_away = away ? dc > CAMERA_AWAY * 0.8f : dc > CAMERA_AWAY;
+    if (now_away != away) say("camera %.1f m from your car: %s", dc, now_away ? "a replay?" : "back on you");
+    away = now_away;
+    if (!away && dc > logged_max + 1) { /* the farthest a normal view has been, for tuning */
+        logged_max = dc;
+        if (dc > 8) say("camera up to %.1f m from your car", dc);
+    }
+    return now_away;
 }
 
 static void build(float W, float H) {
@@ -2247,7 +2316,7 @@ static void build(float W, float H) {
     const Car *you = NULL;
     for (int i = 0; i < count; i++)
         if (cars[i].local && !cars[i].ai) you = &cars[i];
-    if (!race_running(you)) return;
+    int live = race_running(you); /* logs its changes and requests the game font */
     { /* Sentinel: arm on lap 1, report any drone marker before its end. */
         Progress progress[16];
         int n = read_progress(progress, 16);
@@ -2282,49 +2351,42 @@ static void build(float W, float H) {
         if (g_car_alpha[slot] <= 0) g_car_alpha[slot] = target; /* first seen */
         g_car_alpha[slot] += (target - g_car_alpha[slot]) * 0.12f;
     }
-    /* The letterbox has faded the whole HUD out: nothing to build. */
-    if (g_hud_alpha <= 0.002f) return;
-
     float margin = 24 * ui, mw = 440 * ui, mh = 300 * ui, gauge = 400 * ui;
+    /* The game's letterbox bars, from the race's own state: the intro (until
+       a car's race timer runs), the pause menu, your wreck (through its
+       replay to the respawn), the camera cutting away (an instant replay),
+       the results screen, and any moment without a race (loading, menus).
+       The start is the race timer running; the engine's own start reads a
+       car stopped at idle as "not started", so it is only asked for the
+       map's shortcut memory in read_track_graph. */
+    engine_started(you);
+    int started = you && race_clock_running();
+    int away = camera_away(you, (const float (*)[4])cam, has_camera);
+    int finished = race_finished(you);
+    fade_hud(!you || !live || !started || pause_menu_open() || you->wrecked || away || finished);
+    /* Fully faded: nothing to draw. Without a car there is nothing to draw
+       from anyway (a menu, or the results once the race group is gone). */
+    if (g_hud_alpha <= 0.002f || !you) return;
+
     g_world_layer = L_MAP;
-    /* The map and the gauge: not in the intro (until the start), nor while
-       you are wrecked (the replay, up to the respawn). */
-    int started = engine_started(you) && race_clock_running() && !you->wrecked, replay = 0;
-    /* A replay (an instant replay of a takedown, say) films from elsewhere:
-       the camera far from your car. Logged with its distance, to tune. */
-    {
-        static int away = 0;
-        static float logged_max;
-        float dc = has_camera ? sqrtf((cam[0][0] - you->pos[0]) * (cam[0][0] - you->pos[0]) +
-                                      (cam[0][1] - you->pos[1]) * (cam[0][1] - you->pos[1]) +
-                                      (cam[0][2] - you->pos[2]) * (cam[0][2] - you->pos[2]))
-                               : 0;
-        int now_away = away ? dc > CAMERA_AWAY * 0.8f : dc > CAMERA_AWAY;
-        if (now_away != away) say("camera %.1f m from your car: %s", dc, now_away ? "a replay? map and gauge hidden" : "back on you");
-        away = now_away;
-        if (!away && dc > logged_max + 1) { /* the farthest a normal view has been, for tuning */
-            logged_max = dc;
-            if (dc > 8) say("camera up to %.1f m from your car", dc);
-        }
-        if (away) started = 0;
-        replay = away || you->wrecked;
-    }
-    if (started) build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
-    /* the standings too hide in a replay (a wreck's, up to the respawn, or an
-       instant one) */
-    float under = replay ? margin : build_standings(margin, margin, ui, cars, count, you);
+    /* The map and the gauge wait for the start and stop on the results
+       screen; the fade above covers the intro, the pause, wrecks and
+       replays, so nothing hides in one step. */
+    int showing = started && !finished;
+    if (showing) build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
+    float under = build_standings(margin, margin, ui, cars, count, you);
     if (under > margin) {
         float kh = 36 * ui, x = key_prompt(margin, under + 10 * ui, kh, ui, "F8", "HIDE");
         key_prompt(x + 24 * ui, under + 10 * ui, kh, ui, "F10", g_debug ? "DEBUG OFF" : "DEBUG");
     }
-    if (started) {
+    if (showing) {
         char zoom[32];
         if (g_mph) snprintf(zoom, sizeof zoom, "ZOOM %.0f YD", g_zooms[g_zoom] * 1.09361f);
         else snprintf(zoom, sizeof zoom, "ZOOM %.0f M", g_zooms[g_zoom]);
         float kh = 32 * ui, w = kh * 1.3f + kh * 0.3f + text_width(kh * 0.62f, zoom);
         key_prompt(margin + (mw - w) * 0.5f, H - margin - kh, kh, ui, "F9", zoom); /* under the map */
     }
-    if (started) build_speedometer(W - gauge - margin, H - gauge - margin, gauge, ui, you);
+    if (showing) build_speedometer(W - gauge - margin, H - gauge - margin, gauge, ui, you);
     if (g_debug && has_camera) {
         View v;
         camera_view(&v, cam, 0, 0, W, H);
@@ -2349,10 +2411,6 @@ static void hook_reset_slot(void **vtable);
 static IDirect3DTexture9 *g_map_rt;
 static int g_map_rt_w, g_map_rt_h, g_map_offscreen;
 static volatile LONG g_release_rt;
-/* A small copy of the frame, read to find the game's letterbox bars. */
-static IDirect3DSurface9 *g_lb_rt, *g_lb_sys;
-static int g_lb_format;
-static float g_letterbox; /* smoothed top bar, as a fraction of the height */
 /* Set when unloading: the next frame releases the font's texture too. The
    static CRT allocates from the game's own heap and D3D's managed textures
    keep a copy in its address space, so whatever is left on unloading stays
@@ -2362,9 +2420,6 @@ static volatile LONG g_release_all;
 static void release_map_rt(void) {
     if (g_map_rt) IDirect3DTexture9_Release(g_map_rt);
     g_map_rt = NULL;
-    if (g_lb_rt) IDirect3DSurface9_Release(g_lb_rt);
-    if (g_lb_sys) IDirect3DSurface9_Release(g_lb_sys);
-    g_lb_rt = g_lb_sys = NULL;
 }
 
 static void flush(IDirect3DDevice9 *d, int layer, int textured) {
@@ -2603,76 +2658,6 @@ static void capture(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer, const D3
     if (resolved) IDirect3DSurface9_Release(resolved);
 }
 
-/* The game's cinematic letterbox: the black bars across the top and bottom
-   of the frame (the intro, wreck replays, takedowns and the pause screen all
-   get them).  A tiny copy of the frame finds the bar's height; the HUD fades
-   with it, so it no longer pops in and out as the bars animate. */
-#define LB_W 320
-#define LB_H 180
-static void sample_letterbox(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer,
-                             const D3DSURFACE_DESC *desc) {
-    static int complained, tick;
-    if (desc->Format != D3DFMT_X8R8G8B8 && desc->Format != D3DFMT_A8R8G8B8) return;
-    if (tick++ & 1) return; /* a readback every other frame is plenty */
-    if (g_lb_rt && g_lb_format != desc->Format) release_map_rt();
-    if (!g_lb_rt) {
-        if (FAILED(IDirect3DDevice9_CreateRenderTarget(d, LB_W, LB_H, desc->Format,
-                                                       D3DMULTISAMPLE_NONE, 0, FALSE, &g_lb_rt, NULL)) ||
-            !g_lb_rt) {
-            g_lb_rt = NULL;
-            if (!complained++) say("letterbox: render target failed");
-            return;
-        }
-        if (FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(d, LB_W, LB_H, desc->Format,
-                                                                D3DPOOL_SYSTEMMEM, &g_lb_sys, NULL)) ||
-            !g_lb_sys) {
-            g_lb_sys = NULL;
-            IDirect3DSurface9_Release(g_lb_rt);
-            g_lb_rt = NULL;
-            if (!complained++) say("letterbox: readback surface failed");
-            return;
-        }
-        g_lb_format = desc->Format;
-    }
-    if (FAILED(IDirect3DDevice9_StretchRect(d, backbuffer, NULL, g_lb_rt, NULL, D3DTEXF_POINT))) {
-        if (!complained++) say("letterbox: could not stretch the frame");
-        return;
-    }
-    if (FAILED(IDirect3DDevice9_GetRenderTargetData(d, g_lb_rt, g_lb_sys))) {
-        if (!complained++) say("letterbox: could not read the frame");
-        return;
-    }
-    D3DLOCKED_RECT locked;
-    if (FAILED(IDirect3DSurface9_LockRect(g_lb_sys, &locked, NULL, D3DLOCK_READONLY))) return;
-    int top = 0, bottom = 0;
-    BYTE *base = (BYTE *)locked.pBits;
-    for (int y = 0; y < LB_H / 2; y++) {
-        int dark = 1;
-        for (int c = 1; c <= 8; c++) {
-            DWORD p = *(DWORD *)(base + y * locked.Pitch + (c * LB_W / 9) * 4);
-            int r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
-            if (r > 12 || g > 12 || b > 12) { dark = 0; break; }
-        }
-        if (!dark) break;
-        top++;
-    }
-    for (int y = LB_H - 1; y >= LB_H / 2; y--) {
-        int dark = 1;
-        for (int c = 1; c <= 8; c++) {
-            DWORD p = *(DWORD *)(base + y * locked.Pitch + (c * LB_W / 9) * 4);
-            int r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
-            if (r > 12 || g > 12 || b > 12) { dark = 0; break; }
-        }
-        if (!dark) break;
-        bottom++;
-    }
-    IDirect3DSurface9_UnlockRect(g_lb_sys);
-    int bar = top > bottom ? top : bottom;
-    float frac = (float)bar / LB_H;
-    g_letterbox += (frac - g_letterbox) * 0.35f;
-    g_hud_alpha = 1.0f - clampf((g_letterbox - 0.015f) / 0.06f, 0.0f, 1.0f);
-}
-
 static void overlay(IDirect3DDevice9 *d) {
     if (game_has_focus()) {
         if (key_pressed(VK_F8)) g_visible = !g_visible;
@@ -2702,7 +2687,6 @@ static void overlay(IDirect3DDevice9 *d) {
     if (g_frames % 30 == 1) read_settings();
     if (g_frames % 60 == 1) read_track_graph();
     ensure_texture(d);
-    sample_letterbox(d, backbuffer, &desc);
     build((float)desc.Width, (float)desc.Height);
 
     IDirect3DStateBlock9 *saved = NULL;

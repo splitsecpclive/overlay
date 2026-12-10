@@ -44,14 +44,15 @@ track data.
 ## What it shows
 
 `overlay.dll` draws a HUD into Split/Second itself, only while a race is
-running. It hides in menus and while loading (the race's frame counter
-stops), in the pause menu (the byte at `0xD8B104`; online the race goes on
-behind it) and on the results screen (you have finished: your laps reach
-the race's lap count, taken from any car with a valid one, as the local
-player's own can read `0xDEADBEEF`). It also fades out with the game's
-letterbox bars (the intro, a wreck's replay, a takedown's replay and the
-pause screen): a small copy of the frame finds the bars, and the HUD's
-opacity follows them, so it does not pop in and out as they animate.
+running. It fades out wherever the game puts its cinematic letterbox bars:
+the intro and its countdown, the pause menu (the byte at `0xD8B104`;
+online the race goes on behind it), a wreck's replay and a takedown's
+instant replay, and the results screen (you have finished: your laps
+reach the race's lap count, taken from any car with a valid one, as the
+local player's own can read `0xDEADBEEF`). The bars themselves are drawn
+and animated by the game's own UI, so there is nothing to read: the fade
+is driven by that race state, and its opacity ramps at about the bars'
+pace, so the HUD no longer pops in and out as they animate.
 
 - **Top left: the race.** Lap (laps completed + 1, of the lap count at
   `cLaps+0x8C`; both match the game's own HUD), race time, a bar with
@@ -77,16 +78,15 @@ opacity follows them, so it does not pop in and out as they animate.
   top gear show only as the revs dropping)
   and the speed (km/h, or mph with F7). The gauge
   and the map appear at the start (a car's race timer running: the intro and
-  its countdown play letterboxed until then) and hide while you are wrecked
-  (handling block `+0xF60` is 2, from the crash through its replay to the
-  respawn, or 1 after a survival bomb; the vehicle state `+0x67C` also leaves
-  0x1D, the state it drives and sends updates in, through the crash
-  cinematic) or the game cuts away, as for an instant replay of a takedown
-  (its camera more than 25 m from your car; driving, it stays within about
-  8 m). The letterbox fade above covers these too, so the HUD follows the
-  bars instead of hiding in one step.
-  The standings hide in those replays too. The game's
-  power bar already shows drifts, so the gauge does not. Gear and RPM
+  its countdown play letterboxed until then) and stop on the results
+  screen. While you are wrecked (handling block `+0xF60` is 2, from the
+  crash through its replay to the respawn, or 1 after a survival bomb; the
+  vehicle state `+0x67C` also leaves 0x1D, the state it drives and sends
+  updates in, through the crash cinematic) or the game cuts away, as for an
+  instant replay of a takedown (its camera more than 25 m from your car;
+  driving, it stays within about 8 m), the letterbox fade above takes the
+  whole HUD out and back, so nothing hides in one step.
+  The game's power bar already shows drifts, so the gauge does not. Gear and RPM
   are the engine sound's own (the server repository's `docs/game-internals.md`, "Gear and engine
   RPM").
 
