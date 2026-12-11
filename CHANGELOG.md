@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.0](https://github.com/splitsecpclive/overlay/compare/v0.4.0...v0.5.0) (2026-12-11)
+
+
+### Features
+
+* **overlay:** draw the HUD under the game's UI, with a crisp car HUD ([4737167](https://github.com/splitsecpclive/overlay/commit/47371679c4d8777fd6154127b1d491b7088d1587))
+
+
+### Bug Fixes
+
+* **overlay:** fade the HUD from the race state, not from frame reads ([b1429f9](https://github.com/splitsecpclive/overlay/commit/b1429f9940bf188a5aaf86c00c711d8f4380c942))
+* **overlay:** hold the HUD out while the letterbox bars retract ([9a0ffbc](https://github.com/splitsecpclive/overlay/commit/9a0ffbc82994463923ffd518326939e884d2e48f))
+
 ## [0.4.0](https://github.com/splitsecpclive/overlay/compare/v0.3.1...v0.4.0) (2026-12-10)
 
 
