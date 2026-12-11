@@ -7,9 +7,9 @@ nothing anywhere.
 
 ![The HUD in a race, drifting: standings top left, the map bottom left, the rev gauge bottom right](docs/race.jpg)
 
-| On a straight, a rival just wrecked | In traffic at the start |
+| On a straight, a power play ahead | In traffic at the start |
 |---|---|
-| ![On a straight, a rival just wrecked](docs/straight.jpg) | ![In traffic at the start, the standings with gaps to you](docs/traffic.jpg) |
+| ![On a straight under a power play, a rival ahead](docs/straight.jpg) | ![In traffic at the start, the standings with gaps to you](docs/traffic.jpg) |
 
 ## Install
 
@@ -25,6 +25,11 @@ windowed mode of its own, and in exclusive fullscreen an alt-tab can freeze
 it for good, with or without this overlay; in the window, alt-tab is an
 ordinary switch. `borderless=0` in `overlay.ini` (next to the DLL) turns this
 off.
+
+Changing the resolution in the game's options works in that window too: the
+display mode is never switched, so other monitors are not disturbed. (The
+game still renders at the resolution chosen, then presents it at the window's
+size.)
 
 To remove it, delete `dinput8.dll` (and `overlay.ini`, `overlay.log`) from
 that folder. The game loads it as its DirectInput DLL and the overlay passes
@@ -44,15 +49,30 @@ track data.
 ## What it shows
 
 `overlay.dll` draws a HUD into Split/Second itself, only while a race is
-running. It fades out wherever the game puts its cinematic letterbox bars:
-the intro and its countdown, the pause menu (the byte at `0xD8B104`;
-online the race goes on behind it), a wreck's replay and a takedown's
-instant replay, and the results screen (you have finished: your laps
-reach the race's lap count, taken from any car with a valid one, as the
-local player's own can read `0xDEADBEEF`). The bars themselves are drawn
-and animated by the game's own UI, so there is nothing to read: the fade
-is driven by that race state, and its opacity ramps at about the bars'
-pace, so the HUD no longer pops in and out as they animate.
+running. The HUD is drawn *under* the game's own UI, just before the game's
+2D renderer draws: the cinematic letterbox bars, the pause menu (the byte at
+`0xD8B104`; online the race goes on behind it), a wreck's replay and a
+takedown's instant replay, and the results screen (you have finished: your
+laps reach the race's lap count, taken from any car with a valid one, as the
+local player's own can read `0xDEADBEEF`) all paint over it, so it never has
+to be clipped. It does follow the game's own car-side HUD (position, lap and
+power meter beside the car): gone the instant that one stops being drawn in
+a pause, a wreck, a replay or the results, and back over the same fade the
+game plays at the start of a race - a second's hold, then the dial movies'
+own roughly one-second fade in. Before that movie is known (the first frames
+after a load) the race's state is used instead.
+
+(How that insertion point was found - the game's UI renderer call sites, the
+full-size frame target and its `StretchRect` to the backbuffer - is in the
+server repository's `docs/game-internals.md`, "The rendered frame".)
+
+The game's own car-side readouts (your position, the lap, the power meter
+beside the car) are movies the game composes on a 1280x720 stage and then
+renders into a 512x288 texture that it stretches, which is why their text
+looks blocky. The
+overlay lets that one texture be created at the movie's own size instead, so
+its text is drawn at full resolution; the movie itself is untouched, so its
+animations and the power level are exactly the game's.
 
 - **Top left: the race.** Lap (laps completed + 1, of the lap count at
   `cLaps+0x8C`; both match the game's own HUD), race time, a bar with
@@ -76,16 +96,16 @@ pace, so the HUD no longer pops in and out as they animate.
   numbers, and red stripes past the end that flash at the shift point. In the middle the gear (N standing, R rolling
   backwards; the gearbox's gear, so the engine sound's extra upshifts in
   top gear show only as the revs dropping)
-  and the speed (km/h, or mph with F7). The gauge
-  and the map appear at the start (a car's race timer running: the intro and
-  its countdown play letterboxed until then) and stop on the results
-  screen. While you are wrecked (handling block `+0xF60` is 2, from the
-  crash through its replay to the respawn, or 1 after a survival bomb; the
-  vehicle state `+0x67C` also leaves 0x1D, the state it drives and sends
-  updates in, through the crash cinematic) or the game cuts away, as for an
-  instant replay of a takedown (its camera more than 25 m from your car;
-  driving, it stays within about 8 m), the letterbox fade above takes the
-  whole HUD out and back, so nothing hides in one step.
+  and the speed (km/h, or mph with F7). The gauge and the map come and go
+  with the rest of the HUD (at the start with the game's own car HUD, after
+  the intro and its letterboxed countdown) and stop on the results screen.
+  While you are wrecked (handling block `+0xF60` is 2, from the crash
+  through its replay to the respawn, or 1 after a survival bomb; the vehicle
+  state `+0x67C` also leaves 0x1D, the state it drives and sends updates in,
+  through the crash cinematic) or the game cuts away, as for an instant
+  replay of a takedown (its camera more than 25 m from your car; driving, it
+  stays within about 8 m), the HUD goes at once with the game's car HUD and
+  the bars cover the rest, because it is drawn under the UI.
   The game's power bar already shows drifts, so the gauge does not. Gear and RPM
   are the engine sound's own (the server repository's `docs/game-internals.md`, "Gear and engine
   RPM").

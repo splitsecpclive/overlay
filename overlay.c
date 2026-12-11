@@ -302,9 +302,13 @@ static float dot3(const float *a, const float *b) { return a[0] * b[0] + a[1] * 
 static float len3(const float *a) { return sqrtf(dot3(a, a)); }
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-/* The whole HUD fades with the game's letterbox: 1 with no bars, 0 while a
-   cutscene, a wreck's replay or the pause screen has them. */
+/* The HUD's own opacity, following the game's car-side HUD: it is gone the
+   moment that one stops being drawn, and fades back in when it returns. */
 static float g_hud_alpha = 1.0f;
+static LONG g_frames;             /* frames presented so far */
+static IDirect3DTexture9 *g_movie_tex; /* the car-side HUD movie's texture */
+static int g_game_hud_frame = -1; /* the last frame the game drew its HUD quad */
+
 
 /* ---- Batched drawing ----------------------------------------------------- */
 
@@ -345,10 +349,6 @@ static void put(int layer, float x, float y, DWORD colour, float u, float v) {
     o->y = y - 0.5f;
     o->z = 0.0f;
     o->rhw = 1.0f;
-    if (g_hud_alpha < 1.0f) {
-        DWORD a = (DWORD)((colour >> 24) * g_hud_alpha);
-        colour = (a << 24) | (colour & 0x00FFFFFFu);
-    }
     o->colour = colour;
     o->u = u;
     o->v = v;
@@ -1866,6 +1866,11 @@ static void draw_world(const View *pv, float ui, const Car *cars, int count, con
     }
 }
 
+static const char *ordinal_suffix(int n) {
+    return n % 10 == 1 && n % 100 != 11 ? "ST" : n % 10 == 2 && n % 100 != 12 ? "ND"
+         : n % 10 == 3 && n % 100 != 13 ? "RD" : "TH";
+}
+
 static const char *ordinal(int n) {
     static char buf[8];
     const char *suffix = n % 10 == 1 && n % 100 != 11 ? "ST" : n % 10 == 2 && n % 100 != 12 ? "ND"
@@ -1881,6 +1886,11 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
     Progress progress[16];
     int n = read_progress(progress, 16);
     if (n == 0 || !you) return py;
+    /* The race's lap count, for the header before your own progress arrives. */
+    int total_laps = 0;
+    for (int i = 0; i < n; i++)
+        if (progress[i].laps >= 0 && progress[i].total_laps > 0 && progress[i].total_laps < 100)
+            total_laps = progress[i].total_laps;
     int order[16], m = 0;
     float total[16];
     for (int i = 0; i < n; i++) {
@@ -1888,7 +1898,8 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
         total[i] = progress[i].laps * progress[i].lap_length + progress[i].distance;
         order[m++] = i;
     }
-    if (m == 0) return py;
+    /* Even with no progress yet, the header shows its resting values
+       (LAP 1, 0:00.00) instead of appearing a moment after the panel. */
     for (int a = 1; a < m; a++) /* insertion sort, furthest first */
         for (int b = a; b > 0 && total[order[b]] > total[order[b - 1]]; b--) {
             int t = order[b];
@@ -1902,18 +1913,20 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
     const Progress *mine = you->slot < n ? &progress[you->slot] : NULL;
     char buf[96];
     float x = px + pad, y = py + pad;
-    if (mine && mine->laps >= 0) {
-        int lap = mine->laps + 1;
-        if (mine->total_laps > 0 && lap > mine->total_laps) lap = mine->total_laps;
+    {
+        int have = mine && mine->laps >= 0;
+        int lap = have ? mine->laps + 1 : 1;
+        int laps_total = have && mine->total_laps > 0 ? mine->total_laps : total_laps;
+        if (laps_total > 0 && lap > laps_total) lap = laps_total;
         /* Like the game's own place and lap HUD: white words, red number. */
         float after = text(x, y, 40 * ui, C_WHITE, "LAP ");
         snprintf(buf, sizeof buf, "%d", lap);
         after = text(after, y, 40 * ui, C_RED, buf);
-        if (mine->total_laps > 0) {
-            snprintf(buf, sizeof buf, "/%d", mine->total_laps);
+        if (laps_total > 0) {
+            snprintf(buf, sizeof buf, "/%d", laps_total);
             text(after, y, 40 * ui, C_WHITE, buf);
         }
-        int t = (int)(mine->time * 100.0f);
+        int t = have && isfinite(mine->time) && mine->time > 0 ? (int)(mine->time * 100.0f) : 0;
         snprintf(buf, sizeof buf, "%d:%02d.%02d", t / 6000, t / 100 % 60, t % 100);
         fixed_text(px + pw - pad - fixed_width(30 * ui, buf), y + 8 * ui, 30 * ui, C_WHITE, buf);
     }
@@ -1997,14 +2010,6 @@ static void bar(float x, float y, float w, float ui, const char *label, float va
 #define C_RED_ON COL(244, 63, 70, 240)
 #define C_RED_OFF COL(244, 63, 70, 45)
 
-/* Shapes with rounded corners: the shape inset by r, drawn again shifted
-   by r in 16 directions (a disc swept around it). The colour must be opaque,
-   or the copies show where they overlap. */
-static const float g_ring16[16][2] = {
-    {1, 0}, {0.924f, 0.383f}, {0.707f, 0.707f}, {0.383f, 0.924f}, {0, 1}, {-0.383f, 0.924f},
-    {-0.707f, 0.707f}, {-0.924f, 0.383f}, {-1, 0}, {-0.924f, -0.383f}, {-0.707f, -0.707f},
-    {-0.383f, -0.924f}, {0, -1}, {0.383f, -0.924f}, {0.707f, -0.707f}, {0.924f, -0.383f}};
-
 /* A convex quad (xy: 4 corners in order) with its edges moved in by r. */
 static void inset_quad(const float *xy, float r, float *out) {
     float area = 0;
@@ -2029,14 +2034,44 @@ static void inset_quad(const float *xy, float r, float *out) {
     }
 }
 
+/* A convex quad (xy: 4 corners in order) with rounded corners: the quad
+   inset by r, swept out by r in every direction, as one outline (so the
+   shape is one layer and fades as one; overlapping copies of a translucent
+   colour would stack up instead). */
 static void rounded_quad(int layer, const float *xy, float r, DWORD c) {
-    float in[8], moved[8];
+    float in[8], nx[4], ny[4], ox[4 * 8], oy[4 * 8];
+    int n = 0;
     inset_quad(xy, r, in);
-    quad(layer, in, c);
-    for (int k = 0; k < 16; k++) {
-        for (int q = 0; q < 4; q++)
-            moved[2 * q] = in[2 * q] + g_ring16[k][0] * r, moved[2 * q + 1] = in[2 * q + 1] + g_ring16[k][1] * r;
-        quad(layer, moved, c);
+    float area = 0;
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) % 4;
+        area += xy[2 * i] * xy[2 * j + 1] - xy[2 * j] * xy[2 * i + 1];
+    }
+    float sign = area > 0 ? 1.0f : -1.0f;
+    for (int i = 0; i < 4; i++) { /* each edge's outward normal */
+        int j = (i + 1) % 4;
+        float ex = xy[2 * j] - xy[2 * i], ey = xy[2 * j + 1] - xy[2 * i + 1], l = sqrtf(ex * ex + ey * ey);
+        if (l < 1e-4f) l = 1e-4f;
+        nx[i] = ey / l * sign;
+        ny[i] = -ex / l * sign;
+    }
+    enum { ARC = 6 }; /* points per corner */
+    for (int i = 0; i < 4; i++) {
+        int h = (i + 3) % 4; /* the corner is between edge h and edge i */
+        float a0 = atan2f(ny[h], nx[h]), a1 = atan2f(ny[i], nx[i]), d = a1 - a0;
+        while (d > 3.14159265f) d -= 6.2831853f;
+        while (d < -3.14159265f) d += 6.2831853f;
+        for (int k = 0; k < ARC; k++) {
+            float a = a0 + d * k / ARC;
+            ox[n] = in[2 * i] + cosf(a) * r;
+            oy[n] = in[2 * i + 1] + sinf(a) * r;
+            n++;
+        }
+    }
+    float cx = (in[0] + in[2] + in[4] + in[6]) * 0.25f, cy = (in[1] + in[3] + in[5] + in[7]) * 0.25f;
+    for (int k = 0; k < n; k++) {
+        int j = (k + 1) % n;
+        tri(layer, cx, cy, ox[k], oy[k], ox[j], oy[j], c);
     }
 }
 
@@ -2217,8 +2252,8 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
 
 /* Whether a race is running: the race's frame counter moved in the last
    second (it stops in menus, the pause screen and loading), and you have not
-   finished. The HUD is built while it runs; the letterbox fade, not this,
-   hides it. */
+   finished. The HUD is built while it runs; the game's own car-side HUD,
+   not this, says when to hide it. */
 #define PAUSE_MENU 0x00D8B104u
 /* 1 while the pause menu is open (online the race goes on behind it, so the
    frame counter does not stop). Found by pausing in a race, 2026-12-07. */
@@ -2248,7 +2283,7 @@ static int race_running(const Car *you) {
         if (frame != last) moved = now, last = frame;
         running = frame && now - moved < 1000; /* stopped: loading, the results */
         /* The pause menu stops the frame counter offline; keep building
-           anyway, so the HUD can fade out as the bars come in. */
+           anyway, so the game's own HUD can hide ours. */
         int paused = pause_menu_open();
         if (paused) running = 1;
         if (running && !paused && race_finished(you)) running = 0;
@@ -2259,33 +2294,33 @@ static int race_running(const Car *you) {
     return running;
 }
 
-/* The game's cinematic letterbox: black bars across the top and bottom of the
-   frame, in the intro and its countdown, a pause, a wreck's replay, an
-   instant replay and on the results screen. They are drawn and animated by
-   the game's UI (Blink/GFx), so there is no game value to read: the bars'
-   state comes from the race's own state in build(), and the HUD follows
-   their animation in time. Measured off the bars: they slam in over about
-   0.4 s, so the HUD fades out over 0.3 s; they slide out over about a second,
-   so the HUD waits out the first 0.45 s (the bars lie over its corners
-   anyway) and fades back in over the rest. */
-static void fade_hud(int bars) {
+/* The car-side HUD's fade in is the dial movies' own: DialsInfoD and
+   DialsPowerD (resident.ark) play a 30-frame empty lead-in from the start of
+   the race, then a linear alpha tween over 28 frames. At their 30 fps that is
+   a 1.00 s hold and a 0.93 s fade. The game has no separate value for it (the
+   alpha lives in the movie's timeline), so the movies' own animation is
+   mirrored here. Out is instantaneous, as the game's is. */
+#define HUD_IN_HOLD 1.00f
+#define HUD_IN_FADE 0.933f
+static void hud_fade(int hidden, int started) {
     static ULONGLONG last;
-    static int was = -1;
-    static float hold; /* seconds left of the bars' retraction, before fading in */
+    static int was = -1, fade_in;
+    static float shown; /* seconds since it came back */
     ULONGLONG now = GetTickCount64();
     float dt = last ? (float)(now - last) / 1000.0f : 0.0f;
     last = now;
     if (dt > 0.1f) dt = 0.1f; /* a hitch must not skip the fade */
-    if (bars) {
-        hold = 0.45f;
-        g_hud_alpha = clampf(g_hud_alpha - dt / 0.30f, 0.0f, 1.0f);
-    } else if (hold > 0.0f) {
-        hold -= dt;
+    if (hidden) {
+        if (hidden != was) fade_in = !started, shown = 0; /* it left before the race began */
+        g_hud_alpha = 0.0f;
+    } else if (fade_in) {
+        shown += dt;
+        g_hud_alpha = clampf((shown - HUD_IN_HOLD) / HUD_IN_FADE, 0.0f, 1.0f);
+        if (g_hud_alpha >= 1.0f) fade_in = 0;
     } else {
-        g_hud_alpha = clampf(g_hud_alpha + dt / 0.55f, 0.0f, 1.0f);
+        g_hud_alpha = 1.0f;
     }
-    if (bars != was) say("letterbox %s: fading the HUD %s", bars ? "in" : "out", bars ? "out" : "in");
-    was = bars;
+    was = hidden;
 }
 
 /* A replay (an instant replay of a takedown, say) films from elsewhere: the
@@ -2352,7 +2387,7 @@ static void build(float W, float H) {
     int has_camera = read_camera(cam);
     for (int i = 0; i < count; i++)
         for (int k = 0; k < 3; k++) cars[i].pos[k] += cars[i].vel[k] * g_lead;
-    remember(you);
+    if (you) remember(you); /* a menu has no car */
     for (int i = 0; i < count; i++) {
         int slot = cars[i].slot;
         if (slot < 0 || slot >= 16) continue;
@@ -2361,26 +2396,36 @@ static void build(float W, float H) {
         g_car_alpha[slot] += (target - g_car_alpha[slot]) * 0.12f;
     }
     float margin = 24 * ui, mw = 440 * ui, mh = 300 * ui, gauge = 400 * ui;
-    /* The game's letterbox bars, from the race's own state: the intro (until
-       a car's race timer runs), the pause menu, your wreck (through its
-       replay to the respawn), the camera cutting away (an instant replay),
-       the results screen, and any moment without a race (loading, menus).
-       The start is the race timer running; the engine's own start reads a
-       car stopped at idle as "not started", so it is only asked for the
-       map's shortcut memory in read_track_graph. */
+    /* When the game hides its HUD, from the race's own state: the intro
+       (until a car's race timer runs), the pause menu, your wreck (through
+       its replay to the respawn), the camera cutting away (an instant
+       replay), the results screen, and any moment without a race (loading,
+       menus). The start is the race timer running; the engine's own start
+       reads a car stopped at idle as "not started", so it is only asked for
+       the map's shortcut memory in read_track_graph. */
     engine_started(you);
     int started = you && race_clock_running();
     int away = camera_away(you, (const float (*)[4])cam, has_camera);
     int finished = race_finished(you);
-    fade_hud(!you || !live || !started || pause_menu_open() || you->wrecked || away || finished);
-    /* Fully faded: nothing to draw. Without a car there is nothing to draw
-       from anyway (a menu, or the results once the race group is gone). */
-    if (g_hud_alpha <= 0.002f || !you) return;
+    /* Whether the game is showing its own car-side HUD is the best signal we
+       have: it stops drawing that quad in every cinematic (intro, pause,
+       wreck, replay, results) and starts again when the race is back. Use it
+       when the movie is known, and the race's own state before that. */
+    int hidden;
+    if (g_movie_tex && g_game_hud_frame >= 0)
+        hidden = g_game_hud_frame < g_frames - 1;
+    else
+        hidden = !you || !live || !started || pause_menu_open() || you->wrecked || away || finished;
+    hud_fade(hidden, started);
+    /* Gone the same instant the game's own HUD goes; back over its fade.
+       Without a car there is nothing to draw anyway. */
+    if (!you) return;
+    if (g_hud_alpha <= 0.004f) return;
 
     g_world_layer = L_MAP;
     /* The map and the gauge wait for the start and stop on the results
-       screen; the fade above covers the intro, the pause, wrecks and
-       replays, so nothing hides in one step. */
+       screen; the game's own UI covers the intro, the pause, wrecks and
+       replays. */
     int showing = started && !finished;
     if (showing) build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
     float under = build_standings(margin, margin, ui, cars, count, you);
@@ -2443,8 +2488,39 @@ static void flush(IDirect3DDevice9 *d, int layer, int textured) {
         IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
         IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
     }
-    IDirect3DDevice9_SetRenderState(d, D3DRS_SCISSORTESTENABLE, layer == L_MAP && !g_map_offscreen);
-    if (layer == L_MAP) IDirect3DDevice9_SetScissorRect(d, &g_map_rect);
+    /* The map is clipped to its panel. The letterbox bars no longer need to
+       clip anything: the HUD is drawn under the game's UI, so the bars cover
+       whatever part of it they overlap. */
+    if (layer == L_MAP && !g_map_offscreen) {
+        RECT sc = g_map_rect;
+        if (sc.left >= sc.right || sc.top >= sc.bottom) return;
+        IDirect3DDevice9_SetRenderState(d, D3DRS_SCISSORTESTENABLE, TRUE);
+        IDirect3DDevice9_SetScissorRect(d, &sc);
+    } else {
+        IDirect3DDevice9_SetRenderState(d, D3DRS_SCISSORTESTENABLE, FALSE);
+    }
+    /* The map's coverage pass accumulates alpha, so it is faded when it is
+       composited instead. */
+    Vtx *vtx = l->v;
+    int fading = g_hud_alpha < 0.999f && !(layer == L_MAP && g_map_offscreen);
+    if (fading) {
+        static Vtx *scratch;
+        static int cap;
+        if (cap < l->n) {
+            Vtx *grown = (Vtx *)realloc(scratch, sizeof(Vtx) * l->n);
+            if (grown) scratch = grown, cap = l->n;
+            else fading = 0;
+        }
+        if (fading) {
+            for (int i = 0; i < l->n; i++) {
+                DWORD c = l->v[i].colour;
+                DWORD a = (DWORD)(((c >> 24) & 0xFF) * g_hud_alpha);
+                scratch[i] = l->v[i];
+                scratch[i].colour = (a << 24) | (c & 0x00FFFFFFu);
+            }
+            vtx = scratch;
+        }
+    }
     int r = 0;
     for (int i = 0; i < l->n;) {
         /* the next run: up to the next replace range's edge (offscreen map only) */
@@ -2458,7 +2534,7 @@ static void flush(IDirect3DDevice9 *d, int layer, int textured) {
         }
         if (end - i > 30000) end = i + 30000;
         if (replace) IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHABLENDENABLE, FALSE);
-        IDirect3DDevice9_DrawPrimitiveUP(d, D3DPT_TRIANGLELIST, (end - i) / 3, l->v + i, sizeof(Vtx));
+        IDirect3DDevice9_DrawPrimitiveUP(d, D3DPT_TRIANGLELIST, (end - i) / 3, vtx + i, sizeof(Vtx));
         if (replace) IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHABLENDENABLE, TRUE);
         i = end;
     }
@@ -2514,7 +2590,7 @@ static int draw_map_offscreen(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer
             DWORD c[2][2];
             for (int a = 0; a < 2; a++)
                 for (int b = 0; b < 2; b++) {
-                    DWORD f = (DWORD)(255 * fade_at(u[a], FADE_X) * fade_at(v[b], FADE_Y));
+                    DWORD f = (DWORD)(255 * g_hud_alpha * fade_at(u[a], FADE_X) * fade_at(v[b], FADE_Y));
                     c[a][b] = (f << 24) | (f << 16) | (f << 8) | f;
                 }
             float x0 = g_map_rect.left + u[0] * w, x1 = g_map_rect.left + u[1] * w;
@@ -2549,6 +2625,7 @@ static void setup_states(IDirect3DDevice9 *d) {
         {D3DRS_LIGHTING, FALSE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE},
         {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_COLORWRITEENABLE, 0xF},
         {D3DRS_SRGBWRITEENABLE, FALSE}, {D3DRS_CLIPPING, TRUE}, {D3DRS_SHADEMODE, D3DSHADE_GOURAUD},
+        {D3DRS_SCISSORTESTENABLE, FALSE},
         {D3DRS_MULTISAMPLEANTIALIAS, FALSE}, {D3DRS_ANTIALIASEDLINEENABLE, FALSE},
     };
     for (size_t i = 0; i < sizeof states / sizeof states[0]; i++)
@@ -2587,7 +2664,6 @@ static int game_has_focus(void) {
 }
 
 static volatile LONG g_failed;
-static LONG g_frames;
 
 /* Settings from overlay.ini next to the DLL, read every 30 frames:
      lead = seconds   moves every car along its velocity before drawing, to
@@ -2610,35 +2686,18 @@ static void read_settings(void) {
     if (scale > 0) g_width_scale = scale;
 }
 
-/* Saves the finished frame to capture.bmp when capture.request appears next
-   to the DLL (checked every 30 frames), so the screen can be looked at from
-   outside while the game is in exclusive fullscreen. */
-static void capture(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer, const D3DSURFACE_DESC *desc) {
-    char request[MAX_PATH], path[MAX_PATH];
-    snprintf(request, sizeof request, "%s\\capture.request", g_dir);
-    if (g_frames % 30 || GetFileAttributesA(request) == INVALID_FILE_ATTRIBUTES) return;
-    DeleteFileA(request);
-    if (desc->Format != D3DFMT_X8R8G8B8 && desc->Format != D3DFMT_A8R8G8B8) {
-        say("capture: back buffer format %d not supported", (int)desc->Format);
-        return;
-    }
-    IDirect3DSurface9 *source = backbuffer, *resolved = NULL, *copy = NULL;
-    if (desc->MultiSampleType != D3DMULTISAMPLE_NONE) {
-        if (FAILED(IDirect3DDevice9_CreateRenderTarget(d, desc->Width, desc->Height, desc->Format,
-                                                       D3DMULTISAMPLE_NONE, 0, FALSE, &resolved, NULL)) ||
-            FAILED(IDirect3DDevice9_StretchRect(d, backbuffer, NULL, resolved, NULL, D3DTEXF_NONE))) {
-            say("capture: could not resolve the multisampled back buffer");
-            if (resolved) IDirect3DSurface9_Release(resolved);
-            return;
-        }
-        source = resolved;
-    }
+/* Copy a render target to a system-memory surface and save it as a 32-bit
+   top-down BMP next to the DLL. */
+static void write_surface_bmp(IDirect3DDevice9 *d, IDirect3DSurface9 *source,
+                              const D3DSURFACE_DESC *desc, const char *name) {
+    IDirect3DSurface9 *copy = NULL;
     D3DLOCKED_RECT locked;
     if (SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(d, desc->Width, desc->Height, desc->Format,
                                                                D3DPOOL_SYSTEMMEM, &copy, NULL)) &&
         SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(d, source, copy)) &&
         SUCCEEDED(IDirect3DSurface9_LockRect(copy, &locked, NULL, D3DLOCK_READONLY))) {
-        snprintf(path, sizeof path, "%s\\capture.bmp", g_dir);
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\%s", g_dir, name);
         FILE *f = fopen(path, "wb");
         if (f) {
             DWORD row = desc->Width * 4, image = row * desc->Height;
@@ -2657,14 +2716,117 @@ static void capture(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer, const D3
             fwrite(&ih, sizeof ih, 1, f);
             for (UINT y = 0; y < desc->Height; y++) fwrite((BYTE *)locked.pBits + y * locked.Pitch, row, 1, f);
             fclose(f);
-            say("captured %ux%u to capture.bmp", desc->Width, desc->Height);
+            say("wrote %s (%ux%u)", name, desc->Width, desc->Height);
         }
         IDirect3DSurface9_UnlockRect(copy);
     } else {
-        say("capture failed");
+        say("could not read %s back", name);
     }
     if (copy) IDirect3DSurface9_Release(copy);
+}
+
+/* Saves the finished frame to capture.bmp when capture.request appears next
+   to the DLL (checked every 30 frames), so the screen can be looked at from
+   outside while the game is in exclusive fullscreen. */
+static void capture(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer, const D3DSURFACE_DESC *desc) {
+    char request[MAX_PATH];
+    snprintf(request, sizeof request, "%s\\capture.request", g_dir);
+    if (g_frames % 30 || GetFileAttributesA(request) == INVALID_FILE_ATTRIBUTES) return;
+    DeleteFileA(request);
+    if (desc->Format != D3DFMT_X8R8G8B8 && desc->Format != D3DFMT_A8R8G8B8) {
+        say("capture: back buffer format %d not supported", (int)desc->Format);
+        return;
+    }
+    IDirect3DSurface9 *source = backbuffer, *resolved = NULL, *copy = NULL;
+    if (desc->MultiSampleType != D3DMULTISAMPLE_NONE) {
+        if (FAILED(IDirect3DDevice9_CreateRenderTarget(d, desc->Width, desc->Height, desc->Format,
+                                                       D3DMULTISAMPLE_NONE, 0, FALSE, &resolved, NULL)) ||
+            FAILED(IDirect3DDevice9_StretchRect(d, backbuffer, NULL, resolved, NULL, D3DTEXF_NONE))) {
+            say("capture: could not resolve the multisampled back buffer");
+            if (resolved) IDirect3DSurface9_Release(resolved);
+            return;
+        }
+        source = resolved;
+    }
+    write_surface_bmp(d, source, desc, "capture.bmp");
+    if (copy) IDirect3DSurface9_Release(copy);
     if (resolved) IDirect3DSurface9_Release(resolved);
+}
+
+static int g_self_draw; /* our own draws are not the game's */
+static volatile LONG g_hud_drawn; /* the HUD is already on this frame */
+static void *g_frame_surf;         /* the surface the finished frame is copied from */
+static void ui_install(IDirect3DDevice9 *d);
+static DWORD g_movie_obj;      /* the in-race HUD movie's texture descriptor */
+static DWORD g_movie_pass;     /* the pass block that carries its size */
+static int g_movie_size_ok;    /* the movie target has been resized */
+static void movie_patch_size(void);
+
+static const GUID IID_OverlayTex9 = {0x85c31227, 0x3de5, 0x4f00,
+                                     {0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5}};
+
+/* The HUD itself: states and targets set up around the built layers, then put
+   back exactly as they were. Called from inside the game's frame (begin_scene =
+   0, drawing into the target the game is filling) or at Present (begin_scene =
+   1, into the backbuffer). */
+static void draw_overlay(IDirect3DDevice9 *d, int at_present) {
+    if (!g_visible) return;
+    IDirect3DSurface9 *target = NULL;
+    if (at_present) {
+        if (FAILED(IDirect3DDevice9_GetBackBuffer(d, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target))) return;
+    } else if (FAILED(IDirect3DDevice9_GetRenderTarget(d, 0, &target))) {
+        return;
+    }
+    D3DSURFACE_DESC desc;
+    IDirect3DSurface9_GetDesc(target, &desc);
+    if (g_frames <= 1) say("first frame: %ux%u", desc.Width, desc.Height);
+    ensure_texture(d);
+    build((float)desc.Width, (float)desc.Height);
+
+    IDirect3DStateBlock9 *saved = NULL;
+    if (FAILED(IDirect3DDevice9_CreateStateBlock(d, D3DSBT_ALL, &saved))) {
+        IDirect3DSurface9_Release(target);
+        return;
+    }
+    IDirect3DSurface9 *targets[4] = {0};
+    for (DWORD i = 0; i < 4; i++) {
+        if (FAILED(IDirect3DDevice9_GetRenderTarget(d, i, &targets[i]))) targets[i] = NULL;
+        if (i) IDirect3DDevice9_SetRenderTarget(d, i, NULL);
+    }
+    IDirect3DSurface9 *depth = NULL;
+    IDirect3DDevice9_GetDepthStencilSurface(d, &depth);
+    D3DVIEWPORT9 viewport;
+    IDirect3DDevice9_GetViewport(d, &viewport);
+    RECT scissor;
+    IDirect3DDevice9_GetScissorRect(d, &scissor);
+    if (at_present) IDirect3DDevice9_SetRenderTarget(d, 0, target);
+    IDirect3DDevice9_SetDepthStencilSurface(d, NULL);
+    D3DVIEWPORT9 full = {0, 0, desc.Width, desc.Height, 0.0f, 1.0f};
+    IDirect3DDevice9_SetViewport(d, &full);
+
+    g_self_draw = 1;
+    if (!at_present || SUCCEEDED(IDirect3DDevice9_BeginScene(d))) {
+        setup_states(d);
+        flush(d, L_WORLD, 0);
+        flush(d, L_BG, 0);
+        if (!draw_map_offscreen(d, target)) flush(d, L_MAP, 0);
+        flush(d, L_FG, 0);
+        flush(d, L_TEXT, 1);
+        if (at_present) IDirect3DDevice9_EndScene(d);
+    }
+    g_self_draw = 0;
+
+    for (DWORD i = 0; i < 4; i++) {
+        if (i == 0 || targets[i]) IDirect3DDevice9_SetRenderTarget(d, i, targets[i]);
+        if (targets[i]) IDirect3DSurface9_Release(targets[i]);
+    }
+    IDirect3DDevice9_SetDepthStencilSurface(d, depth);
+    if (depth) IDirect3DSurface9_Release(depth);
+    IDirect3DDevice9_SetViewport(d, &viewport);
+    IDirect3DDevice9_SetScissorRect(d, &scissor);
+    IDirect3DStateBlock9_Apply(saved);
+    IDirect3DStateBlock9_Release(saved);
+    IDirect3DSurface9_Release(target);
 }
 
 static void overlay(IDirect3DDevice9 *d) {
@@ -2679,53 +2841,32 @@ static void overlay(IDirect3DDevice9 *d) {
         if (key_pressed(VK_F9)) g_zoom = (g_zoom + 1) % 5;
         if (key_pressed(VK_F10)) g_debug = !g_debug;
     }
-    if (!g_visible) return;
-
-    IDirect3DSurface9 *backbuffer = NULL;
-    if (FAILED(IDirect3DDevice9_GetBackBuffer(d, 0, 0, D3DBACKBUFFER_TYPE_MONO, &backbuffer))) return;
-    D3DSURFACE_DESC desc;
-    IDirect3DSurface9_GetDesc(backbuffer, &desc);
-    if (g_frames++ == 0) say("first frame: %ux%u", desc.Width, desc.Height);
     /* The throwaway device's vtable may not be the game's (fullscreen: it
        falls back to a reference device), so hook Reset on the device that
        presents. */
     if ((*(void ***)d)[16] != (void *)hook_reset) {
         hook_reset_slot(*(void ***)d);
+        ui_install(d);
         say("hooked Reset on the game's device (vtable %p)", (void *)*(void ***)d);
     }
-    if (g_frames % 30 == 1) read_settings();
+    if (g_frames++ % 30 == 1) read_settings();
+    /* Until the pass block is found, look again often: the movie is
+       rendered wrong in the meantime, so this wants to be short. */
+    if (g_movie_size_ok && g_frames % (g_movie_pass ? 60 : 10) == 0) movie_patch_size();
     if (g_frames % 60 == 1) read_track_graph();
-    ensure_texture(d);
-    build((float)desc.Width, (float)desc.Height);
-
-    IDirect3DStateBlock9 *saved = NULL;
-    if (FAILED(IDirect3DDevice9_CreateStateBlock(d, D3DSBT_ALL, &saved))) {
-        IDirect3DSurface9_Release(backbuffer);
-        return;
+    /* Normally the frame's own draw, before the game's UI, has done it. A
+       frame without that pass (a loading screen) draws here instead. */
+    if (!g_hud_drawn) draw_overlay(d, 1);
+    g_hud_drawn = 0;
+    if (g_frames % 30 == 0) { /* the finished frame, for capture.bmp */
+        IDirect3DSurface9 *bb = NULL;
+        if (SUCCEEDED(IDirect3DDevice9_GetBackBuffer(d, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+            D3DSURFACE_DESC desc;
+            IDirect3DSurface9_GetDesc(bb, &desc);
+            capture(d, bb, &desc);
+            IDirect3DSurface9_Release(bb);
+        }
     }
-    IDirect3DSurface9 *targets[4] = {0};
-    for (DWORD i = 0; i < 4; i++) {
-        if (FAILED(IDirect3DDevice9_GetRenderTarget(d, i, &targets[i]))) targets[i] = NULL;
-        if (i) IDirect3DDevice9_SetRenderTarget(d, i, NULL);
-    }
-    IDirect3DDevice9_SetRenderTarget(d, 0, backbuffer);
-    if (SUCCEEDED(IDirect3DDevice9_BeginScene(d))) {
-        setup_states(d);
-        flush(d, L_WORLD, 0);
-        flush(d, L_BG, 0);
-        if (!draw_map_offscreen(d, backbuffer)) flush(d, L_MAP, 0);
-        flush(d, L_FG, 0);
-        flush(d, L_TEXT, 1);
-        IDirect3DDevice9_EndScene(d);
-    }
-    capture(d, backbuffer, &desc);
-    for (DWORD i = 0; i < 4; i++) {
-        if (i == 0 || targets[i]) IDirect3DDevice9_SetRenderTarget(d, i, targets[i]);
-        if (targets[i]) IDirect3DSurface9_Release(targets[i]);
-    }
-    IDirect3DStateBlock9_Apply(saved);
-    IDirect3DStateBlock9_Release(saved);
-    IDirect3DSurface9_Release(backbuffer);
 }
 
 /* ---- Borderless window ------------------------------------------------------
@@ -2773,6 +2914,10 @@ static void cover_monitor(HWND window) {
                  SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 }
 
+/* The last mode the device was created or reset to. A Reset to a different
+   size is the player changing resolution: the game owns that path. */
+static UINT g_bb_w, g_bb_h;
+
 typedef HRESULT(WINAPI *CreateDeviceFn)(IDirect3D9 *, UINT, D3DDEVTYPE, HWND, DWORD,
                                         D3DPRESENT_PARAMETERS *, IDirect3DDevice9 **);
 static CreateDeviceFn g_create_device;
@@ -2781,6 +2926,18 @@ static void **g_create_slot;
 static HRESULT WINAPI hook_create_device(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE type, HWND focus,
                                          DWORD flags, D3DPRESENT_PARAMETERS *pp,
                                          IDirect3DDevice9 **out) {
+    if (pp) { /* remember the mode we started in, to recognise a resolution change */
+        g_bb_w = pp->BackBufferWidth;
+        g_bb_h = pp->BackBufferHeight;
+        if (!g_bb_w || !g_bb_h) {
+            HWND window = pp->hDeviceWindow ? pp->hDeviceWindow : focus;
+            RECT r;
+            if (window && GetClientRect(window, &r) && r.right > r.left && r.bottom > r.top) {
+                g_bb_w = r.right - r.left;
+                g_bb_h = r.bottom - r.top;
+            }
+        }
+    }
     if (make_windowed(pp)) {
         HWND window = pp->hDeviceWindow ? pp->hDeviceWindow : focus;
         cover_monitor(window);
@@ -2810,6 +2967,11 @@ typedef HRESULT(WINAPI *PresentFn)(IDirect3DDevice9 *, const RECT *, const RECT 
                                    const RGNDATA *);
 static PresentFn g_present;
 static volatile LONG g_inflight, g_unloading;
+static int overlay_fault(EXCEPTION_POINTERS *info) {
+    say("overlay fault at %p (eip %p), dll base %p",
+        info->ExceptionRecord->ExceptionAddress, (void *)(UINT_PTR)info->ContextRecord->Eip, (void *)g_module);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 static BYTE *g_hotpatched;     /* the hooked function, if hot-patched */
 static BYTE *g_chained;        /* a jmp another hook put at Present's start, now aimed at ours */
 static LONG g_chained_old;     /* its old displacement */
@@ -2828,7 +2990,7 @@ static HRESULT WINAPI hook_present(IDirect3DDevice9 *d, const RECT *src, const R
     if (!g_unloading && !g_failed && !g_release_rt) {
         __try {
             overlay(d);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (overlay_fault(GetExceptionInformation())) {
             g_failed = 1;
             say("overlay raised 0x%08lx; drawing stopped", GetExceptionCode());
         }
@@ -2842,17 +3004,42 @@ typedef HRESULT(WINAPI *ResetFn)(IDirect3DDevice9 *, D3DPRESENT_PARAMETERS *);
 static ResetFn g_reset;
 static void **g_reset_slot;
 static HRESULT WINAPI hook_reset(IDirect3DDevice9 *d, D3DPRESENT_PARAMETERS *pp) {
-    release_map_rt(); /* a default-pool resource left alive makes Reset fail */
-    if (make_windowed(pp)) {
-        D3DDEVICE_CREATION_PARAMETERS created;
-        HWND window = pp->hDeviceWindow;
-        if (!window && SUCCEEDED(IDirect3DDevice9_GetCreationParameters(d, &created)))
-            window = created.hFocusWindow;
-        cover_monitor(window);
-        say("Reset: fullscreen %ux%u kept a borderless window", pp->BackBufferWidth,
-            pp->BackBufferHeight);
+    __try {
+        release_map_rt(); /* a default-pool resource left alive makes Reset fail */
+        UINT w = pp ? pp->BackBufferWidth : 0, h = pp ? pp->BackBufferHeight : 0;
+        int resized = g_bb_w && (w != g_bb_w || h != g_bb_h);
+        if (resized) {
+            /* Everything we cached belongs to the old device state. */
+            say("Reset: %ux%u -> %ux%u (resolution change)", g_bb_w, g_bb_h, w, h);
+            g_frame_surf = NULL;
+            g_movie_obj = 0;
+            g_movie_pass = 0;
+            g_movie_size_ok = 0;
+        }
+        if (make_windowed(pp)) {
+            /* Fullscreen is never wanted: a real mode switch would also
+               disturb the other displays. With the window already covering
+               the monitor, the new backbuffer is simply presented into it. */
+            D3DDEVICE_CREATION_PARAMETERS created;
+            HWND window = pp->hDeviceWindow;
+            if (!window && SUCCEEDED(IDirect3DDevice9_GetCreationParameters(d, &created)))
+                window = created.hFocusWindow;
+            cover_monitor(window);
+            say("Reset: fullscreen %ux%u kept a borderless window", pp->BackBufferWidth,
+                pp->BackBufferHeight);
+        }
+        HRESULT hr = g_reset(d, pp);
+        if (FAILED(hr)) {
+            say("Reset %ux%u failed: 0x%08lx", w, h, (unsigned long)hr);
+        } else if (pp && pp->BackBufferWidth && pp->BackBufferHeight) {
+            g_bb_w = pp->BackBufferWidth;
+            g_bb_h = pp->BackBufferHeight;
+        }
+        return hr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        say("Reset hook raised 0x%08lx", GetExceptionCode());
+        return D3DERR_DEVICELOST;
     }
-    return g_reset(d, pp);
 }
 
 static void hook_reset_slot(void **vtable) {
@@ -2918,8 +3105,332 @@ static int hook(void **vtable) {
     return 1;
 }
 
+/* ---- Drawing before the game UI --------------------------------------------
+   The game's 2D UI - the HUD movie with its letterbox bars, the pause menu and
+   the frontend menus - is drawn at the end of the frame by one renderer: every
+   such draw call is made from these two call sites in the executable (measured,
+   stable across runs; the 3D world and the post-processing chain have their
+   own). The whole finished frame, scene and UI alike, lives in a full-size
+   render target that is then copied to the backbuffer, and the UI draws
+   straight into it. Drawing the overlay into that same target at the first
+   full-size UI draw of the frame therefore puts it under all of the UI: menus
+   and bars simply cover it - no fade, no clip, no timing. A frame that never
+   reaches that pass draws at Present instead. */
+#define UI_DRAW_INDEXED 0x1367DBu /* IDirect3DDevice9::DrawIndexedPrimitive */
+#define UI_DRAW_UP      0x13601Bu /* IDirect3DDevice9::DrawPrimitiveUP */
+#define FRAME_STRETCH   0x10E496u /* the StretchRect that copies the frame to the backbuffer */
+
+static DWORD g_exe_base, g_exe_end;
+static int g_ui_hook;                 /* the draw hooks are in place */
+static void *g_cur_tex[16];           /* textures bound, per stage */
+
+static void ui_install(IDirect3DDevice9 *d);
+
+/* A draw call made by the game's UI renderer? */
+static int is_ui_draw(void *caller) {
+    DWORD off = (DWORD)(UINT_PTR)caller - g_exe_base;
+    return off == UI_DRAW_INDEXED || off == UI_DRAW_UP;
+}
+
+/* Is the current target the very surface the game copies onto the backbuffer?
+   Exact, so no other full-size target (an enlarged movie, a post-process
+   buffer) can be mistaken for the frame. */
+static int frame_target(IDirect3DDevice9 *d) {
+    IDirect3DSurface9 *rt = NULL;
+    int same = 0;
+    if (SUCCEEDED(IDirect3DDevice9_GetRenderTarget(d, 0, &rt))) {
+        same = g_frame_surf && (void *)rt == g_frame_surf;
+        IDirect3DSurface9_Release(rt);
+    }
+    return same;
+}
+
+/* Is the current target the size of the screen (the backbuffer, or the frame's
+   own full-size target that is copied onto it)? */
+static int screen_size_target(IDirect3DDevice9 *d) {
+    IDirect3DSurface9 *rt = NULL, *bb = NULL;
+    int same = 0;
+    if (SUCCEEDED(IDirect3DDevice9_GetRenderTarget(d, 0, &rt)) &&
+        SUCCEEDED(IDirect3DDevice9_GetBackBuffer(d, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+        D3DSURFACE_DESC a = {0}, b = {0};
+        IDirect3DSurface9_GetDesc(rt, &a);
+        IDirect3DSurface9_GetDesc(bb, &b);
+        same = a.Width == b.Width && a.Height == b.Height;
+    }
+    if (rt) IDirect3DSurface9_Release(rt);
+    if (bb) IDirect3DSurface9_Release(bb);
+    return same;
+}
+
+typedef HRESULT(WINAPI *SetTexFn)(IDirect3DDevice9 *, DWORD, IDirect3DBaseTexture9 *);
+static SetTexFn g_set_tex;
+typedef HRESULT(WINAPI *StretchFn)(IDirect3DDevice9 *, IDirect3DSurface9 *, const RECT *, IDirect3DSurface9 *, const RECT *, D3DTEXTUREFILTERTYPE);
+static StretchFn g_stretch;
+typedef HRESULT(WINAPI *DrawFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT);
+typedef HRESULT(WINAPI *DrawIdxFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
+typedef HRESULT(WINAPI *DrawUPFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, const void *, UINT);
+typedef HRESULT(WINAPI *DrawIdxUPFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void *,
+                                     D3DFORMAT, const void *, UINT);
+static DrawFn g_draw_p;
+static DrawIdxFn g_draw_idx;
+static DrawUPFn g_draw_up;
+static DrawIdxUPFn g_draw_idx_up;
+typedef HRESULT(WINAPI *CreateTexFn)(IDirect3DDevice9 *, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL,
+                                     IDirect3DTexture9 **, HANDLE *);
+static CreateTexFn g_create_tex;
+static void **g_slots[7];
+static void *g_slots_old[7];
+static int g_slots_n;
+
+static void ui_patch(void **vtable, int slot, void *fn) {
+    DWORD old;
+    if (g_slots_n >= 7 || !VirtualProtect(&vtable[slot], 4, PAGE_READWRITE, &old)) return;
+    g_slots_old[g_slots_n] = vtable[slot];
+    g_slots[g_slots_n++] = &vtable[slot];
+    InterlockedExchangePointer(&vtable[slot], fn);
+    VirtualProtect(&vtable[slot], 4, old, &old);
+}
+
+static void ui_uninstall(void) {
+    DWORD old;
+    for (int i = g_slots_n - 1; i >= 0; i--) {
+        if (g_slots[i] && VirtualProtect(g_slots[i], 4, PAGE_READWRITE, &old)) {
+            InterlockedExchangePointer(g_slots[i], g_slots_old[i]);
+            VirtualProtect(g_slots[i], 4, old, &old);
+        }
+    }
+    g_slots_n = 0;
+    g_ui_hook = 0;
+}
+
+static void before_draw_inner(IDirect3DDevice9 *d, void *caller) {
+    /* Is the game drawing its own car-side HUD this frame? Its movie is the
+       signal for when ours should be on screen: it stops being drawn in
+       every cinematic and comes back when the race does. */
+    if (!g_self_draw && g_movie_tex) {
+        for (int st = 0; st < 16; st++)
+            if ((IDirect3DTexture9 *)g_cur_tex[st] == g_movie_tex) {
+                g_game_hud_frame = g_frames;
+                break;
+            }
+    }
+    if (!g_ui_hook || g_self_draw || !g_visible) return;
+    if (!is_ui_draw(caller)) return;
+    if (g_hud_drawn) return;
+    /* The frame's surface is known from the game's own copy of it to the
+       backbuffer; before that (the first frames of a race) fall back to the
+       size test. */
+    if (g_frame_surf ? !frame_target(d) : !screen_size_target(d)) return;
+    if (InterlockedCompareExchange(&g_hud_drawn, 1, 0) != 0) return;
+    draw_overlay(d, 0); /* inside the game's scene, into its own target */
+}
+
+/* A fault in here runs inside the game's own rendering, where an exception
+   would take the game down with it: stop drawing inside the frame instead. */
+static void before_draw(IDirect3DDevice9 *d, void *caller) {
+    __try {
+        before_draw_inner(d, caller);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_ui_hook = 0;
+        say("HUD hook raised 0x%08lx; drawing at Present only", GetExceptionCode());
+    }
+}
+
+/* The in-race HUD movie (position, lap, the power meter beside the car) is
+   rendered into a 512x288 texture and then stretched over the screen, so all
+   of its text is blocky. Give that one texture the size of the screen, and
+   patch the movie renderer's own copy of its size (the object holds it at
+   +0x64/+0x68, and CreateTexture receives &object[0x60] as ppTexture), so the
+   viewport and projection it sets follow and the movie renders at full
+   resolution. */
+/* The in-race HUD movie is authored at 1280x720 (as every UI movie in the
+   ark is) but the game renders it into a 512x288 target and stretches that,
+   so its text is rasterised at 0.4x. Render it at its native size instead:
+   the movie view scales with the target, so the glyphs rasterise 2.5x bigger
+   and the composition is unchanged. The pass block ("HUD_pass") carries the
+   same size at +0x4C/+0x50 next to its texture descriptor at +0x64. */
+/* The movie's target follows the display: at the screen's height, 16:9, never
+   below the movie's native 1280x720 and never above 2560x1440. */
+static UINT g_movie_want_w, g_movie_want_h;
+
+static void movie_patch_size(void) {
+    if (!g_movie_obj) return;
+    DWORD want[2] = {g_movie_want_w, g_movie_want_h};
+    if (g_movie_pass) { /* forget a pass block that is no longer ours */
+        DWORD owner = 0;
+        if (!peek(g_movie_pass + 0x64, &owner, 4) || owner != g_movie_obj) g_movie_pass = 0;
+    }
+    __try {
+        memcpy((void *)(UINT_PTR)(g_movie_obj + 0x64), want, sizeof want);
+        if (g_movie_pass) memcpy((void *)(UINT_PTR)(g_movie_pass + 0x4c), want, sizeof want);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (g_movie_pass) return;
+    /* The pass block is usually within a couple of MB of the descriptor, but
+       that heap arena is not one contiguous run: walk the committed regions
+       instead of stepping off the first unreadable page. */
+    MEMORY_BASIC_INFORMATION mbi;
+    DWORD lo = g_movie_obj > 0x400000u ? g_movie_obj - 0x400000u : 0x10000u;
+    DWORD hi = g_movie_obj + 0x400000u;
+    for (DWORD at = lo; at < hi;) {
+        if (!VirtualQuery((void *)(UINT_PTR)at, &mbi, sizeof mbi)) break;
+        DWORD base = (DWORD)(UINT_PTR)mbi.BaseAddress, end = base + (DWORD)mbi.RegionSize;
+        if (end <= at) break;
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD)) {
+            DWORD to = end < hi ? end : hi;
+            DWORD found = 0, fw = 0, fh = 0;
+            __try {
+                for (DWORD p = (at + 3) & ~3u; p + 4 <= to; p += 4) {
+                    if (*(volatile DWORD *)(UINT_PTR)p != g_movie_obj) continue;
+                    DWORD w = *(volatile DWORD *)(UINT_PTR)(p - 0x18);
+                    DWORD h = *(volatile DWORD *)(UINT_PTR)(p - 0x14);
+                    if ((w == 512 && h == 288) || (w == g_movie_want_w && h == g_movie_want_h)) {
+                        found = p - 0x64, fw = w, fh = h;
+                        break;
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) { /* a page that does not read */ }
+            if (found) {
+                g_movie_pass = found;
+                say("HUD pass at %p: %lux%lu -> %lux%lu", (void *)(UINT_PTR)g_movie_pass,
+                    (unsigned long)fw, (unsigned long)fh, (unsigned long)g_movie_want_w,
+                    (unsigned long)g_movie_want_h);
+                __try {
+                    memcpy((void *)(UINT_PTR)(g_movie_pass + 0x4c), want, sizeof want);
+                } __except (EXCEPTION_EXECUTE_HANDLER) { }
+                return;
+            }
+        }
+        at = end;
+    }
+}
+
+static HRESULT WINAPI hook_create_texture(IDirect3DDevice9 *d, UINT width, UINT height, UINT levels,
+                                          DWORD usage, D3DFORMAT format, D3DPOOL pool,
+                                          IDirect3DTexture9 **out, HANDLE *shared) {
+    if (!g_self_draw && (usage & D3DUSAGE_RENDERTARGET) && width == 512 && height == 288) {
+        g_movie_want_w = 1280; /* the movie's native size: 1x */
+        g_movie_want_h = 720;
+        HRESULT r = g_create_tex(d, g_movie_want_w, g_movie_want_h, levels, usage, format, pool, out,
+                                 shared);
+        if (FAILED(r)) { /* keep the movie working at whatever size succeeds */
+            g_movie_want_w = width;
+            g_movie_want_h = height;
+            r = g_create_tex(d, width, height, levels, usage, format, pool, out, shared);
+        }
+        if (SUCCEEDED(r) && out) {
+            g_movie_tex = *out;
+            g_movie_obj = (DWORD)(UINT_PTR)out - 0x60;
+            g_movie_pass = 0;
+            g_movie_size_ok = 1;
+            say("HUD movie %ux%u -> %lux%lu, object %p", width, height,
+                (unsigned long)g_movie_want_w, (unsigned long)g_movie_want_h, (void *)out);
+            movie_patch_size();
+        }
+        return r;
+    }
+    return g_create_tex(d, width, height, levels, usage, format, pool, out, shared);
+}
+
+static HRESULT WINAPI hook_stretch(IDirect3DDevice9 *d, IDirect3DSurface9 *src, const RECT *sr,
+                                   IDirect3DSurface9 *dst, const RECT *dr, D3DTEXTUREFILTERTYPE filter) {
+    HRESULT r = g_stretch(d, src, sr, dst, dr, filter);
+    DWORD off = (DWORD)(UINT_PTR)_ReturnAddress() - g_exe_base;
+    if (src && off == FRAME_STRETCH && g_frame_surf != (void *)src) {
+        D3DSURFACE_DESC sd = {0};
+        IDirect3DSurface9_GetDesc(src, &sd);
+        g_frame_surf = (void *)src;
+        say("frame target: surface %p %ux%u", (void *)src, sd.Width, sd.Height);
+    }
+    return r;
+}
+
+static HRESULT WINAPI hook_set_texture(IDirect3DDevice9 *d, DWORD stage, IDirect3DBaseTexture9 *t) {
+    if (stage < 16 && !g_self_draw) g_cur_tex[stage] = t;
+    return g_set_tex(d, stage, t);
+}
+
+
+static HRESULT WINAPI hook_draw_prim(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, UINT start, UINT count) {
+    InterlockedIncrement(&g_inflight);
+    before_draw(d, _ReturnAddress());
+    HRESULT r = g_draw_p(d, type, start, count);
+    InterlockedDecrement(&g_inflight);
+    return r;
+}
+static HRESULT WINAPI hook_draw_indexed(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, INT base,
+                                        UINT min_index, UINT vertices, UINT start, UINT count) {
+    InterlockedIncrement(&g_inflight);
+    before_draw(d, _ReturnAddress());
+    HRESULT r = g_draw_idx(d, type, base, min_index, vertices, start, count);
+    InterlockedDecrement(&g_inflight);
+    return r;
+}
+static HRESULT WINAPI hook_draw_up(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, UINT count,
+                                   const void *vertices, UINT stride) {
+    InterlockedIncrement(&g_inflight);
+    before_draw(d, _ReturnAddress());
+    HRESULT r = g_draw_up(d, type, count, vertices, stride);
+    InterlockedDecrement(&g_inflight);
+    return r;
+}
+static HRESULT WINAPI hook_draw_idx_up(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, UINT min_index,
+                                       UINT vertices, UINT count, const void *indices, D3DFORMAT format,
+                                       const void *stream, UINT stride) {
+    InterlockedIncrement(&g_inflight);
+    before_draw(d, _ReturnAddress());
+    HRESULT r = g_draw_idx_up(d, type, min_index, vertices, count, indices, format, stream, stride);
+    InterlockedDecrement(&g_inflight);
+    return r;
+}
+
+static void ui_install(IDirect3DDevice9 *d) {
+    if (g_ui_hook) return;
+    if (!g_bb_w) { /* injected into a running session: learn the current mode */
+        IDirect3DSurface9 *bb = NULL;
+        if (SUCCEEDED(IDirect3DDevice9_GetBackBuffer(d, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+            D3DSURFACE_DESC bd = {0};
+            IDirect3DSurface9_GetDesc(bb, &bd);
+            IDirect3DSurface9_Release(bb);
+            g_bb_w = bd.Width;
+            g_bb_h = bd.Height;
+        }
+    }
+    {   /* the game executable's range, to recognise its call sites */
+        BYTE *b = (BYTE *)GetModuleHandleA(NULL);
+        g_exe_base = (DWORD)(UINT_PTR)b;
+        DWORD nt = b ? *(DWORD *)(b + 0x3C) : 0;
+        DWORD size = nt ? *(DWORD *)(b + nt + 0x18 + 56) : 0;
+        g_exe_end = g_exe_base + (size ? size : 0x2000000);
+        say("game exe %p..%p, UI callers %p %p", (void *)(UINT_PTR)g_exe_base,
+            (void *)(UINT_PTR)g_exe_end, (void *)(UINT_PTR)(g_exe_base + UI_DRAW_INDEXED),
+            (void *)(UINT_PTR)(g_exe_base + UI_DRAW_UP));
+    }
+    void **vt = *(void ***)d;
+    /* IDirect3DDevice9 vtable: 65 SetTexture, 81 DrawPrimitive,
+       82 DrawIndexedPrimitive, 83 DrawPrimitiveUP, 84 DrawIndexedPrimitiveUP. */
+    g_create_tex = (CreateTexFn)vt[23];
+    g_set_tex = (SetTexFn)vt[65];
+    ui_patch(vt, 23, (void *)hook_create_texture);
+    g_draw_p = (DrawFn)vt[81];
+    g_draw_idx = (DrawIdxFn)vt[82];
+    g_draw_up = (DrawUPFn)vt[83];
+    g_draw_idx_up = (DrawIdxUPFn)vt[84];
+    ui_patch(vt, 65, (void *)hook_set_texture);
+    ui_patch(vt, 81, (void *)hook_draw_prim);
+    ui_patch(vt, 82, (void *)hook_draw_indexed);
+    ui_patch(vt, 83, (void *)hook_draw_up);
+    ui_patch(vt, 84, (void *)hook_draw_idx_up);
+    g_stretch = (StretchFn)vt[34];
+    ui_patch(vt, 34, (void *)hook_stretch);
+    g_ui_hook = g_slots_n == 7;
+    say("drawing the HUD under the game's UI: %s", g_ui_hook ? "on" : "hooks failed");
+}
+
 static void unhook(void) {
     DWORD old;
+    ui_uninstall();
     if (g_chained && VirtualProtect(g_chained, 5, PAGE_EXECUTE_READWRITE, &old)) {
         InterlockedExchange((volatile LONG *)(g_chained + 1), g_chained_old);
         VirtualProtect(g_chained, 5, old, &old);
