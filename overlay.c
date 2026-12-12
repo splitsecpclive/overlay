@@ -237,9 +237,14 @@ static int read_progress(Progress *out, int max) {
     }
     for (DWORD i = 0; i < n; i++) {
         if (out[i].laps < 0) {
-            /* Pre-start sentinel: with every timer still zero the
-               race has not begun, so lap 0 is the true count. */
-            if (longest == 0) out[i].laps = 0;
+            /* Sentinel lap count (all slots can read -1 through lap 1,
+               Port Bridge 2026-12-12: timers at 45.8 s, laps still -1):
+               lap 0 is the true count both before the start (every
+               timer zero) and once a timer runs (lap 1 in progress,
+               the first crossing not yet counted). Without this,
+               race_clock_running's laps>=0 test never passes on such
+               a race and the HUD stays hidden for the whole first lap. */
+            out[i].laps = 0;
             if (!(out[i].total_laps > 0 && out[i].total_laps < 100)) out[i].total_laps = total;
             continue;
         }
