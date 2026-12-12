@@ -228,12 +228,21 @@ static int read_progress(Progress *out, int max) {
     int total = 0;
     float longest = 0;
     for (DWORD i = 0; i < n; i++) {
-        if (out[i].laps < 0) continue;
+        /* The total itself is readable even on sentinel slots
+           (all three read laps=-1, total=2 in one race), so take
+           it (and the timer) from every slot, sentinel or not.
+           (Ported from the server mods copy.) */
         if (out[i].total_laps > 0 && out[i].total_laps < 100) total = out[i].total_laps;
         if (isfinite(out[i].time) && out[i].time > longest && out[i].time < 100000.0f) longest = out[i].time;
     }
     for (DWORD i = 0; i < n; i++) {
-        if (out[i].laps < 0) continue;
+        if (out[i].laps < 0) {
+            /* Pre-start sentinel: with every timer still zero the
+               race has not begun, so lap 0 is the true count. */
+            if (longest == 0) out[i].laps = 0;
+            if (!(out[i].total_laps > 0 && out[i].total_laps < 100)) out[i].total_laps = total;
+            continue;
+        }
         if (!(out[i].total_laps > 0 && out[i].total_laps < 100)) out[i].total_laps = total;
         if (!isfinite(out[i].time) || out[i].time < 0 || out[i].time >= 100000.0f) out[i].time = longest;
         if (out[i].laps > 99) out[i].laps = -1;
@@ -992,6 +1001,12 @@ static short g_model_link[MAX_NODES];
 static int model_link_open(int l);
 static Road g_roads;
 static short g_road_link[MAX_NODES];
+/* Whether the file's roads are this track's graph (the file is a
+   Downtown reconstruction): set when the game graph is (re)read.
+   On other tracks most links match nothing, and the map draws
+   the game's own graph instead of Downtown fragments. (Ported
+   from the server mods copy.) */
+static int g_roads_on_track;
 static int road_link_open(int l) {
     int k = g_road_link[l];
     return !g_track.from_game || (k >= 0 && g_track.drivable[k]);
@@ -1342,14 +1357,22 @@ static void read_track_graph(void) {
     if (g_engine_live)
         for (int l = 0; l < m; l++)
             if (g_track.drivable[l]) g_track_was_open[l] = 1;
-    if (remap)
+    if (remap) {
+        int matched = 0;
         for (int l = 0; l < g_roads.links; l++) {
             g_road_link[l] = -1;
             for (int k = 0; k < m && g_road_link[l] < 0; k++)
                 if (g_track.a[k] == g_roads.a[l] && g_track.b[k] == g_roads.b[l]) g_road_link[l] = (short)k;
             for (int k = 0; k < m && g_road_link[l] < 0; k++) /* driven the other way */
                 if (g_track.a[k] == g_roads.b[l] && g_track.b[k] == g_roads.a[l]) g_road_link[l] = (short)k;
+            if (g_road_link[l] >= 0) matched++;
         }
+        int on_track = g_roads.links && matched * 2 > g_roads.links;
+        if (on_track != g_roads_on_track || g_roads.links == 0)
+            say("model roads %s this track (%d/%d links matched)", on_track ? "match" : "do not match",
+                matched, g_roads.links);
+        g_roads_on_track = on_track;
+    }
     if (remap)
         for (int l = 0; l < g_model.links; l++) {
             const float *a = g_model.centre[g_model.a[l]], *b = g_model.centre[g_model.b[l]];
@@ -1560,7 +1583,14 @@ static void world_box(const View *v, const Car *c, float width, DWORD colour, DW
    overlap (junctions, node chains side by side) the edges inside the road
    are covered and only its outline shows; give twice the visible width. */
 static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int outline) {
-    const Road *road = g_roads.links ? &g_roads : g_model.links ? &g_model : &g_track;
+    /* The file's roads only where they are this track's graph;
+       elsewhere (a track with no reconstruction yet) the game's
+       own graph. Before the game graph is read, the file stands in. */
+    const Road *road = &g_track;
+    if (g_track.from_game) {
+        if (g_roads_on_track && g_roads.links) road = &g_roads;
+    } else if (g_roads.links) road = &g_roads;
+    else if (g_model.links) road = &g_model;
     /* the curves: SST4's for the road graph, track_curves' for the game's */
     float(*cl)[3] = road == &g_roads ? g_curve_left : road == &g_track ? g_tc_left : NULL;
     float(*cr)[3] = road == &g_roads ? g_curve_right : g_tc_right;
@@ -1704,12 +1734,12 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     float sx = ll > 1e-3f ? lx : you->rot[0][0], sz = ll > 1e-3f ? lz : you->rot[0][2];
     if (left[0] * sx + left[2] * sz < 0) left[0] = -left[0], left[2] = -left[2];
 
-    float span = g_zooms[g_zoom], back = span * 0.55f, height = span * 0.42f, ahead = span * 0.3f;
+    float span = g_zooms[g_zoom], back = span * 0.55f, height = span * 0.42f;
     View v;
     float target[3];
     for (int k = 0; k < 3; k++) {
         v.eye[k] = you->pos[k] - h[k] * back;
-        target[k] = you->pos[k] + h[k] * ahead;
+        target[k] = you->pos[k]; /* centred on the car marker (server mods copy) */
     }
     v.eye[1] += height;
     float d[3] = {target[0] - v.eye[0], target[1] - v.eye[1], target[2] - v.eye[2]}, dl = len3(d);
@@ -2254,12 +2284,23 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
    second (it stops in menus, the pause screen and loading), and you have not
    finished. The HUD is built while it runs; the game's own car-side HUD,
    not this, says when to hide it. */
-#define PAUSE_MENU 0x00D8B104u
 /* 1 while the pause menu is open (online the race goes on behind it, so the
-   frame counter does not stop). Found by pausing in a race, 2026-12-07. */
+   frame counter does not stop). The FE manager's movie stack (slots at
+   +0x0C, top index at +0x54) tops out at the movie named "pause" then
+   (sampled live, 2026-12-12; in a race the top is TimerOverlay). This
+   replaces the 0xD8B104 byte, which is also 1 in rotated/clean camera
+   views. (Ported from the server mods copy.) */
 static int pause_menu_open(void) {
-    BYTE paused = 0;
-    return peek(PAUSE_MENU, &paused, 1) && paused == 1;
+    DWORD mgr = word(0x00D64E0Cu), top;
+    char name[16];
+    int depth;
+    if (!mgr) return 0;
+    depth = (int)word(mgr + 0x54);
+    if (depth < 0 || depth > 8) return 0;
+    top = word(mgr + 0x0C + 4 * depth);
+    if (!top || !peek(top + 0x14, name, sizeof name - 1)) return 0;
+    name[sizeof name - 1] = 0;
+    return !strncmp(name, "pause", 5);
 }
 
 /* Finished: your laps reach the race's lap count (read from your car's slot;
@@ -2357,10 +2398,54 @@ static void build(float W, float H) {
         cars[kept++] = cars[i];
     }
     count = kept;
-    const Car *you = NULL;
-    for (int i = 0; i < count; i++)
-        if (cars[i].local && !cars[i].ai) you = &cars[i];
+    float cam[4][4];
+    int has_camera = read_camera(cam);
+    /* Which car is ours? (Ported from the server mods copy.) Bit 4
+       clear + bit 3 clear is not enough where a host masters other
+       stations' slots itself: they also read local-human. Take the
+       candidate nearest the camera eye (the camera rides on the
+       local car), prefer one with live inputs, and lock the slot
+       only once the pick is confident (camera within ~12 m of it):
+       grid/cinematic cameras at GO can sit nearer another car,
+       and locking then anchored the whole race on the wrong car.
+       Until confident, no car is shown as the player at all. */
+    static int you_slot = -1;
+    const Car *you = NULL, *sticky = NULL, *nearest = NULL, *active = NULL;
+    float sticky_d2 = 1e30f, near_d2 = 1e30f, act_d2 = 1e30f;
+    for (int i = 0; i < count; i++) {
+        Car *c = &cars[i];
+        if (!c->local || c->ai) continue;
+        if (!you) you = c;
+        float d2 = 1e30f;
+        if (has_camera) {
+            float dx = c->pos[0] - cam[0][0], dy = c->pos[1] - cam[0][1],
+                  dz = c->pos[2] - cam[0][2];
+            d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < near_d2) near_d2 = d2, nearest = c;
+        }
+        if (c->accel > 0.02f || c->brake > 0.02f || fabsf(c->steer) > 0.02f) {
+            if (d2 < act_d2) act_d2 = d2, active = c;
+        }
+        if (c->slot == you_slot) sticky = c, sticky_d2 = d2;
+    }
+    int confident = 0;
+    if (sticky && (!has_camera || sticky_d2 <= 625.0f || !nearest || near_d2 >= 144.0f)) {
+        you = sticky;
+        confident = 1;
+    } else if (active && act_d2 < 625.0f) {
+        you = active;
+        confident = 1;
+    } else if (nearest) {
+        you = nearest;
+        confident = near_d2 < 144.0f;
+    }
     int live = race_running(you); /* logs its changes and requests the game font */
+    if (!live) you_slot = -1; /* next race re-picks at the grid */
+    if (!confident) you = NULL; /* not sure it is us: show nothing as the player */
+    else if (you && you->slot != you_slot) {
+        you_slot = you->slot;
+        say("local car: slot %d (%s)", you->slot, you->name);
+    }
     { /* Sentinel: arm on lap 1, report any drone marker before its end. */
         Progress progress[16];
         int n = read_progress(progress, 16);
@@ -2383,8 +2468,6 @@ static void build(float W, float H) {
             last_vstate = you->state;
         }
     }
-    float cam[4][4];
-    int has_camera = read_camera(cam);
     for (int i = 0; i < count; i++)
         for (int k = 0; k < 3; k++) cars[i].pos[k] += cars[i].vel[k] * g_lead;
     if (you) remember(you); /* a menu has no car */
@@ -2829,7 +2912,806 @@ static void draw_overlay(IDirect3DDevice9 *d, int at_present) {
     IDirect3DSurface9_Release(target);
 }
 
+/* ---- Login screen: clipboard paste and prompt-bar keys ------------------- */
+
+#define FE_MANAGER 0x00D64E0Cu /* frontend movie manager singleton */
+
+/* The credentials screen is up: the manager's +0x0C is its movie
+   stack (promptbar always at index 1), +0x54 the top index
+   (signed -1 before the first push). The credentials movie
+   (onlineprofilecreation, or createsave/signin in other flows)
+   is on top then; at the main menu the promptbar is on top, in
+   a race the Letterbox movie. (mgr+0x14 alone is a stale stack
+   slot, not the top.) Sampled live in both states, 2026-12-12. */
+static int login_screen_up(void) {
+    static const char *const names[] = {"onlineprofile", "createsave", "profilecreation", "signin"};
+    DWORD mgr = word(FE_MANAGER);
+    DWORD top;
+    char name[24];
+    int depth, named = 0;
+    if (!mgr) return 0;
+    depth = (int)word(mgr + 0x54);
+    if (depth < 0 || depth > 8) return 0;
+    top = word(mgr + 0x0C + 4 * depth);
+    if (!top) return 0;
+    if (!peek(top + 0x14, name, sizeof name - 1)) return 0;
+    name[sizeof name - 1] = 0;
+    for (int i = 0; i < (int)(sizeof names / sizeof names[0]) && !named; i++)
+        named = !strncmp(name, names[i], strlen(names[i]));
+    return named;
+}
+
+/* Whether the race frame counter is moving (menus: stopped), without
+   race_running's finished-laps check: gates clipboard pasting to
+   menus, where the keys cannot steer a car. */
+static int race_active_now(void) {
+    static DWORD last;
+    static ULONGLONG moved;
+    if (word(RUN_STATE) != RUN_STATE_VTABLE) return 0;
+    DWORD race = word(RUN_STATE + 0x10), frame = race ? word(race + 0x1A738) : 0;
+    ULONGLONG now = GetTickCount64();
+    if (frame != last) moved = now, last = frame;
+    int running = frame && now - moved < 400;
+    return running;
+}
+
+static void type_scan(WORD scan, int up) {
+    INPUT in = {0};
+    in.type = INPUT_KEYBOARD;
+    in.ki.wScan = scan;
+    in.ki.dwFlags = KEYEVENTF_SCANCODE | (up ? KEYEVENTF_KEYUP : 0);
+    SendInput(1, &in, sizeof in);
+}
+
+/* Paste the clipboard into the focused text field as synthesized
+   keys: the login movie takes no WM_PASTE, and typing a password
+   there is slow. Printable ASCII only, at most 32 chars (the fields
+   take 16); keys go through VkKeyScanEx for the active layout, so
+   each character lands as typed whatever the layout. The keys are
+   sent one per few frames by paste_drive(), never with a Sleep in
+   this hook: the game polls its keyboard device on this thread
+   between frames, so a key held only while the hook sleeps is down
+   and up again before the next poll and never registers. */
+typedef struct {
+    WORD scan;
+    int shift;
+    int altgr; /* Ctrl+Alt held with the key (e.g. $ on the hu layout) */
+} PasteKey;
+/* The whole paste goes out as a burst of key events inside a
+   single Present (verified 2026-12-12: the game's keyboard path
+   buffers events, so the string lands instantly and exactly —
+   repeats included — where per-frame state pacing merged them). */
+#define PASTE_SETTLE_FRAMES 1
+
+static PasteKey g_paste_keys[32];
+static int g_paste_count, g_paste_index, g_paste_phase; /* 0: modifiers down, 1: key down, 2: key up, 3: gap */
+static int g_paste_shift_down, g_paste_char_down, g_paste_altgr_down, g_paste_delay;
+static long g_paste_frame, g_paste_until_frame, g_paste_delay_since_frame;
+static WORD g_paste_shift_scan, g_paste_ctrl_scan, g_paste_alt_scan;
+
+static void paste_clipboard(void) {
+    char text[64];
+    int n = 0;
+    if (!OpenClipboard(NULL)) return;
+    HANDLE h = GetClipboardData(CF_TEXT);
+    if (h) {
+        const char *p = GlobalLock(h);
+        if (p) {
+            while (p[n] && n < (int)sizeof text - 1) { text[n] = p[n]; n++; }
+            GlobalUnlock(h);
+        }
+    }
+    if (!n) {
+        h = GetClipboardData(CF_UNICODETEXT);
+        if (h) {
+            const wchar_t *p = GlobalLock(h);
+            if (p) n = WideCharToMultiByte(CP_ACP, 0, p, -1, text, sizeof text - 1, NULL, NULL);
+            if (p) GlobalUnlock(h);
+            if (n < 0) n = 0;
+        }
+    }
+    CloseClipboard();
+    HKL layout = GetKeyboardLayout(0);
+    g_paste_shift_scan = (WORD)MapVirtualKeyExA(VK_SHIFT, MAPVK_VK_TO_VSC_EX, layout);
+    g_paste_ctrl_scan = (WORD)MapVirtualKeyExA(VK_CONTROL, MAPVK_VK_TO_VSC_EX, layout);
+    g_paste_alt_scan = (WORD)MapVirtualKeyExA(VK_MENU, MAPVK_VK_TO_VSC_EX, layout);
+    g_paste_count = 0;
+    {
+        char skipped[40];
+        int sk = 0;
+        for (int i = 0; i < n && g_paste_count < 32; i++) {
+            unsigned char c = (unsigned char)text[i];
+            SHORT scan;
+            int mods;
+            WORD vk, sc;
+            int altgr = 0;
+            if (c < 0x20 || c > 0x7E) continue;
+            scan = VkKeyScanExA(c, layout);
+            if (scan < 0) { if (sk < (int)sizeof skipped - 1) skipped[sk++] = (char)c; continue; }
+            mods = HIBYTE(scan);
+            /* AltGr characters report Ctrl+Alt (6, plus Shift = 7):
+               type those with Ctrl+Alt held. A lone Ctrl or Alt
+               modifier is a control combination, not a character. */
+            if ((mods & 6) == 6) altgr = 1;
+            else if (mods & 6) { if (sk < (int)sizeof skipped - 1) skipped[sk++] = (char)c; continue; }
+            vk = LOBYTE(scan);
+            sc = (WORD)MapVirtualKeyExA(vk, MAPVK_VK_TO_VSC_EX, layout);
+            if (!sc) { if (sk < (int)sizeof skipped - 1) skipped[sk++] = (char)c; continue; }
+            g_paste_keys[g_paste_count].scan = sc;
+            g_paste_keys[g_paste_count].shift = mods & 1;
+            g_paste_keys[g_paste_count].altgr = altgr;
+            g_paste_count++;
+        }
+        skipped[sk] = 0;
+        if (g_paste_count) {
+            g_paste_index = 0;
+            g_paste_phase = 0;
+            /* Settle before the first keystroke: the game's input
+               device reacquires after a focus change and drops keys
+               sent in that window (first chars of a paste lost). */
+            g_paste_delay = 1;
+            g_paste_delay_since_frame = g_paste_frame;
+            g_paste_until_frame = g_paste_frame + PASTE_SETTLE_FRAMES;
+            say("pasted %d chars from the clipboard (layout %08lx%s%s)", g_paste_count,
+                (unsigned long)(UINT_PTR)layout, sk ? ", skipped: " : "", skipped);
+        } else if (sk) {
+            say("paste: nothing typeable (layout %08lx, skipped: %s)",
+                (unsigned long)(UINT_PTR)layout, skipped);
+        }
+    }
+}
+
+/* Advance the paste; called every frame. Waits for focus and for
+   the Ctrl+V chord release (below), then sends the whole queued
+   string as one burst of key events in a single frame. */
+static void paste_drive(void) {
+    PasteKey *k;
+    g_paste_frame++;
+    if (!g_paste_count) return;
+    if (!game_has_focus()) {
+        k = &g_paste_keys[g_paste_index];
+        if (g_paste_char_down) type_scan(k->scan, 1);
+        if (g_paste_shift_down) type_scan(g_paste_shift_scan, 1);
+        if (g_paste_altgr_down) {
+            type_scan(g_paste_ctrl_scan, 1);
+            type_scan(g_paste_alt_scan, 1);
+        }
+        g_paste_count = 0;
+        g_paste_phase = 0;
+        g_paste_char_down = g_paste_shift_down = g_paste_altgr_down = g_paste_delay = 0;
+        say("paste aborted (focus lost)");
+        return;
+    }
+    if (g_paste_delay) {
+        /* The first keystroke must wait until the user's own
+           Ctrl+V chord is fully released: sent while Ctrl is
+           still held, it lands as a Ctrl+key control chord and
+           the field swallows it (only the first char was lost at
+           36 ms timings; the rest typed fine). Physical typing
+           has no chord held, which is why it lands at any speed.
+           Wait for release (+ one settle frame), capped at
+           60 frames. */
+        int chord_held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) ||
+                         (GetAsyncKeyState(VK_MENU) & 0x8000) ||
+                         (GetAsyncKeyState('V') & 0x8000);
+        if (chord_held && g_paste_frame - g_paste_delay_since_frame < 60) {
+            g_paste_until_frame = g_paste_frame + PASTE_SETTLE_FRAMES;
+            return;
+        }
+        if (g_paste_frame < g_paste_until_frame) return;
+        g_paste_delay = 0;
+    }
+    /* Burst: every queued key event now, in this one frame. */
+    while (g_paste_index < g_paste_count) {
+        k = &g_paste_keys[g_paste_index++];
+        if (k->altgr) {
+            type_scan(g_paste_ctrl_scan, 0);
+            type_scan(g_paste_alt_scan, 0);
+        }
+        if (k->shift) type_scan(g_paste_shift_scan, 0);
+        type_scan(k->scan, 0);
+        type_scan(k->scan, 1);
+        if (k->shift) type_scan(g_paste_shift_scan, 1);
+        if (k->altgr) {
+            type_scan(g_paste_ctrl_scan, 1);
+            type_scan(g_paste_alt_scan, 1);
+        }
+    }
+    g_paste_count = 0;
+    g_paste_phase = 0;
+    g_paste_index = 0;
+}
+
+/* Keystroke sampler (2026-12-12): timestamps the user's own typing
+   on the login screen to tune paste timings from measured holds and
+   gaps instead of guesses. Edges are sampled once per Present, so
+   values carry a frame of quantization; percentiles smooth that.
+   Summaries are logged after 2 s idle. Our own injected paste keys
+   and Ctrl/Alt chords are not sampled. */
+static double ks_now_ms(void) {
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER t;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+
+#define KS_MAX 1024
+static int g_ks_hold[KS_MAX], g_ks_gap[KS_MAX], g_ks_rep[KS_MAX], g_ks_shift[KS_MAX];
+static int g_ks_nhold, g_ks_ngap, g_ks_nrep, g_ks_nshift;
+static BYTE g_ks_prev[256];
+static double g_ks_down_t[256], g_ks_up_t[256];
+static double g_ks_last_up, g_ks_last_activity, g_ks_shift_down_t;
+static int g_ks_dirty, g_ks_shift_pending;
+
+static void ks_push(int *arr, int *n, int v) {
+    if (*n < KS_MAX) arr[(*n)++] = v;
+}
+
+static int ks_cmp(const void *a, const void *b) {
+    return *(const int *)a - *(const int *)b;
+}
+
+static void ks_append(char *buf, size_t cap, const char *what, int *arr, int n) {
+    char tmp[80];
+    size_t used;
+    if (!n) return;
+    qsort(arr, (size_t)n, sizeof(int), ks_cmp);
+    snprintf(tmp, sizeof tmp, "%s min%d p10=%d med%d max%d (n%d)  ", what, arr[0],
+             arr[n / 10], arr[n / 2], arr[n - 1], n);
+    used = strlen(buf);
+    if (used < cap - 1) strncat(buf, tmp, cap - used - 1);
+}
+
+static int ks_trackable(int vk) {
+    return (vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z') || vk == VK_SPACE ||
+           (vk >= 0xBA && vk <= 0xE2);
+}
+
+static void ks_poll(void) {
+    double now;
+    int ctrlalt, shift_down;
+    if (g_paste_count || !game_has_focus() || !login_screen_up()) return;
+    now = ks_now_ms();
+    ctrlalt = (GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState(VK_MENU) & 0x8000);
+    shift_down = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    if (shift_down && !g_ks_shift_pending && !g_ks_prev[VK_SHIFT]) {
+        g_ks_shift_down_t = now;
+        g_ks_shift_pending = 1;
+    }
+    if (!shift_down) g_ks_shift_pending = 0;
+    g_ks_prev[VK_SHIFT] = (BYTE)shift_down;
+    for (int vk = 0x20; vk <= 0xFE; vk++) {
+        int down;
+        if (!ks_trackable(vk)) continue;
+        down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        if (down && !g_ks_prev[vk]) {
+            if (!ctrlalt) {
+                g_ks_down_t[vk] = now;
+                if (g_ks_up_t[vk] > 0 && now > g_ks_up_t[vk])
+                    ks_push(g_ks_rep, &g_ks_nrep, (int)(now - g_ks_up_t[vk]));
+                else if (g_ks_last_up > 0 && now > g_ks_last_up)
+                    ks_push(g_ks_gap, &g_ks_ngap, (int)(now - g_ks_last_up));
+                if (shift_down && g_ks_shift_pending) {
+                    ks_push(g_ks_shift, &g_ks_nshift, (int)(now - g_ks_shift_down_t));
+                    g_ks_shift_pending = 0;
+                }
+                g_ks_dirty = 1;
+                g_ks_last_activity = now;
+            }
+        } else if (!down && g_ks_prev[vk]) {
+            if (g_ks_down_t[vk] > 0) {
+                ks_push(g_ks_hold, &g_ks_nhold, (int)(now - g_ks_down_t[vk]));
+                g_ks_up_t[vk] = now;
+                g_ks_last_up = now;
+                g_ks_down_t[vk] = 0;
+            }
+        }
+        g_ks_prev[vk] = (BYTE)down;
+    }
+    if (g_ks_dirty && g_ks_last_activity > 0 && now - g_ks_last_activity > 2000 &&
+        g_ks_nhold + g_ks_ngap + g_ks_nrep >= 5) {
+        char buf[512] = "";
+        ks_append(buf, sizeof buf, "hold:", g_ks_hold, g_ks_nhold);
+        ks_append(buf, sizeof buf, "gap:", g_ks_gap, g_ks_ngap);
+        ks_append(buf, sizeof buf, "repeat:", g_ks_rep, g_ks_nrep);
+        ks_append(buf, sizeof buf, "shiftlead:", g_ks_shift, g_ks_nshift);
+        say("keysample: %s", buf);
+        g_ks_nhold = g_ks_ngap = g_ks_nrep = g_ks_nshift = 0;
+        g_ks_dirty = 0;
+        g_ks_last_up = 0;
+        memset(g_ks_down_t, 0, sizeof g_ks_down_t);
+        memset(g_ks_up_t, 0, sizeof g_ks_up_t);
+    }
+}
+
+/* ---- The game's prompt bar, reused for the login screen's keys ----
+   The bottom-row prompts (ESC BACK, Enter SELECT, ...) are not drawn
+   by this overlay: they belong to CommonUI::cLayer_PromptBar playing
+   Prompt_Bar.gfx (docs/game-internals.md, "The prompt bar"). Slots
+   A/B keep the screen's own prompts; X/Y/START gain Delete ("[space]
+   cap" — legends are fixed per slot on PC: X=Space, Y=Tab, START=End,
+   so Y's Tab is exact and X/START need their keyText_txt overwritten:
+   done below too), Switch field and Paste. The screen's own slot
+   texts and button mask are saved on entry and restored on exit. */
+#define PROMPTBAR_VTABLE 0x00BBA98Cu
+
+static DWORD promptbar_object(void) {
+    DWORD mgr = word(FE_MANAGER);
+    if (!mgr) return 0;
+    DWORD table = word(mgr + 8);
+    if (!table) return 0;
+    DWORD pb = word(table); /* slot 0: the promptbar movie object */
+    return pb && word(pb) == PROMPTBAR_VTABLE ? pb : 0;
+}
+
+/* Direct calls to the PB_* handler bodies (the dispatcher's cases):
+   FUN_004da7a0 (BarOn) and FUN_004d9c90 (Buttons) on the promptbar
+   object itself, via the __fastcall register trick (__thiscall
+   bodies: ECX = this, dummy EDX, args on the stack; MSVC allows
+   __thiscall only on member functions). The command-handler invoke
+   by name did not reach these registrations in tests. */
+typedef void (__fastcall *pb_baron_t)(void *);
+typedef void (__fastcall *pb_direct_t)(void *, void *, DWORD);
+
+static void pb_direct(DWORD fn_addr, DWORD pb, DWORD arg, const char *what) {
+    pb_direct_t fn = NULL;
+    memcpy(&fn, &fn_addr, sizeof fn);
+    __try {
+        fn((void *)(UINT_PTR)pb, NULL, arg);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        say("promptbar direct %s failed", what);
+    }
+}
+
+static void pb_baron_direct(DWORD pb) {
+    pb_baron_t fn = NULL;
+    DWORD fn_addr = 0x004DA7A0u;
+    memcpy(&fn, &fn_addr, sizeof fn);
+    __try {
+        fn((void *)(UINT_PTR)pb);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        say("promptbar direct BarOn failed");
+    }
+}
+
+/* Set one slot's text directly: FUN_004da090(probe entry, text)
+   writes "<entry>.text_txt.text" on the movie and re-measures its
+   width. (PB_ButtonText/FUN_004dade0 only reached the skew bar in
+   tests.) Entries (probe table 0xD14AB0, stride 0x1C):
+   bar A/B/X/Y/START at 0xD14B90.., barskew at 0xD14C1C.. */
+static void pb_set_slot(DWORD entry, const char *text) {
+    typedef void (__fastcall *pb_slottext_t)(void *, void *, DWORD);
+    pb_slottext_t fn = NULL;
+    DWORD fn_addr = 0x004DA090u;
+    memcpy(&fn, &fn_addr, sizeof fn);
+    __try {
+        fn((void *)(UINT_PTR)entry, NULL, (DWORD)(UINT_PTR)text);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        say("promptbar set slot 0x%x failed", entry);
+    }
+}
+
+/* A slot's key legend lives at "<slot>.icon_mc.keyText_txt.text"
+   (fixed per slot by PB_ButtonText: X=KEY_SPACE, START=KEY_END).
+   Set it through the movie's string setter directly: routing it
+   through FUN_004da090 (by pointing a probe entry at the icon)
+   stomps the entry's cached slot _x with the icon's local _x on
+   every call, and the tick's lerp then keeps re-animating the
+   slot position from there. */
+static void pb_set_legend(DWORD entry, const char *icon_path, const char *text) {
+    typedef void (__fastcall *pb_setter_t)(void *, void *, const char *, void *, int);
+    DWORD pb = promptbar_object();
+    DWORD wrap, movie, vt, fn_addr;
+    pb_setter_t fn = NULL;
+    char path[128];
+    struct {
+        int type;
+        int pad;
+        const char *str;
+    } val;
+    (void)entry;
+    if (!pb) return;
+    wrap = word(pb + 0x68);
+    if (!wrap) return;
+    movie = word(wrap + 4);
+    vt = movie ? word(movie) : 0;
+    fn_addr = vt ? word(vt + 0x2C) : 0;
+    if (!fn_addr) return;
+    memcpy(&fn, &fn_addr, sizeof fn);
+    snprintf(path, sizeof path, "%s.keyText_txt.text", icon_path);
+    val.type = 4;
+    val.pad = 0;
+    val.str = text;
+    __try {
+        fn((void *)(UINT_PTR)movie, NULL, path, &val, 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        say("promptbar set legend %s failed", path);
+    }
+}
+
+/* The X slot's PC icon is the narrow generic key; "Backspace" needs
+   the wide-key frame the Enter slot uses (PC_GenKeyLong), via the
+   movie's Invoke (vtable +0x48: path, &arg Value, &ret Value, 1). */
+static void pb_icon_wide_x(void) {
+    typedef void (__fastcall *pb_movie_invoke_t)(void *, void *, const char *, void *, void *, int);
+    DWORD pb = promptbar_object();
+    DWORD wrap, movie, vt, fn_addr;
+    pb_movie_invoke_t fn = NULL;
+    struct {
+        int type;
+        int pad;
+        const char *str;
+    } arg;
+    struct {
+        int type;
+        int pad;
+        void *ptr;
+    } ret;
+    if (!pb) return;
+    wrap = word(pb + 0x68);
+    if (!wrap) return;
+    movie = word(wrap + 4);
+    vt = movie ? word(movie) : 0;
+    fn_addr = vt ? word(vt + 0x48) : 0;
+    if (!fn_addr) return;
+    memcpy(&fn, &fn_addr, sizeof fn);
+    arg.type = 4;
+    arg.pad = 0;
+    arg.str = "PC_GenKeyLong";
+    ret.type = 0x14;
+    ret.pad = 0;
+    ret.ptr = NULL;
+    __try {
+        fn((void *)(UINT_PTR)movie, NULL, "main.bar_mc.buttonX_mc.icon_mc.gotoAndStop", &ret, &arg, 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        say("promptbar wide icon failed");
+    }
+}
+
+/* Set a movieclip property through the movie setter (vtable +0x2C:
+   path, &Value{type 3 = number, double}, 1). */
+static void pb_set_prop(const char *path, double value) {
+    typedef void (__fastcall *pb_setter_t)(void *, void *, const char *, void *, int);
+    DWORD pb = promptbar_object();
+    DWORD wrap, movie, vt, fn_addr;
+    pb_setter_t fn = NULL;
+    struct {
+        int type;
+        int pad;
+        double num;
+    } val;
+    if (!pb) return;
+    wrap = word(pb + 0x68);
+    if (!wrap) return;
+    movie = word(wrap + 4);
+    vt = movie ? word(movie) : 0;
+    fn_addr = vt ? word(vt + 0x2C) : 0;
+    if (!fn_addr) return;
+    memcpy(&fn, &fn_addr, sizeof fn);
+    val.type = 3;
+    val.pad = 0;
+    val.num = value;
+    __try {
+        fn((void *)(UINT_PTR)movie, NULL, path, &val, 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        say("promptbar set %s failed", path);
+    }
+}
+
+/* Read a field's _x through FUN_004da090's probe (it stores
+   "<entry0>._x" into entry[5] after setting "<entry0><entry1>"). */
+static float pb_read_field_x(DWORD entry, const char *fieldpath, const char *text) {
+    DWORD saved0 = *(DWORD *)(UINT_PTR)entry;
+    DWORD saved1 = *(DWORD *)(UINT_PTR)(entry + 4);
+    float x = 0, saved_x = 0;
+    memcpy(&saved_x, (void *)(UINT_PTR)(entry + 20), sizeof saved_x);
+    *(DWORD *)(UINT_PTR)entry = (DWORD)(UINT_PTR)fieldpath;
+    *(DWORD *)(UINT_PTR)(entry + 4) = (DWORD)(UINT_PTR)".text";
+    pb_set_slot(entry, text);
+    memcpy(&x, (void *)(UINT_PTR)(entry + 20), sizeof x);
+    memcpy((void *)(UINT_PTR)(entry + 20), &saved_x, sizeof saved_x); /* slot _x cache back */
+    *(DWORD *)(UINT_PTR)entry = saved0;
+    *(DWORD *)(UINT_PTR)(entry + 4) = saved1;
+    return x;
+}
+
+static float g_pb_field_x_bar = -1e9f, g_pb_field_x_skew = -1e9f;
+
+/* _xscale shrinks around the text field's top-left registration,
+   drifting the legend left of the cap centre: offset _x by a
+   stored base plus the recentring delta (idempotent per call). */
+/* Recentring delta for the shrunk legend, and restore bias (0:
+   restore to the captured base; eject restores scales/_x too, so
+   reloads start from the movie's own state and cannot drift). */
+#define PB_CENTER_DELTA (9)
+#define PB_FIELD_RESTORE_BIAS (0)
+
+static void pb_center_x_legend(DWORD entry, const char *fieldpath, float *base) {
+    char path[128];
+    if (*base == -1e9f) *base = pb_read_field_x(entry, fieldpath, "Backspace");
+    snprintf(path, sizeof path, "%s._x", fieldpath);
+    pb_set_prop(path, (double)*base + PB_CENTER_DELTA);
+}
+
+static float g_pb_text_x_bar = -1e9f, g_pb_text_x_skew = -1e9f;
+
+/* The stretched Backspace cap reaches into its "Delete" label:
+   shift the label right within its slot (the tick positions the
+   slot itself, so this only widens the icon-to-text gap). */
+static void pb_shift_x_text(DWORD entry, const char *textpath, float *base) {
+    char path[128];
+    if (*base == -1e9f) *base = pb_read_field_x(entry, textpath, "Delete");
+    snprintf(path, sizeof path, "%s._x", textpath);
+    pb_set_prop(path, (double)*base + 12);
+}
+
+#define PB_BAR_X 0x00D14BC8u
+#define PB_BAR_Y 0x00D14BE4u
+#define PB_BAR_START 0x00D14C00u
+#define PB_SKEW_X 0x00D14C54u
+#define PB_SKEW_Y 0x00D14C70u
+#define PB_SKEW_START 0x00D14C8Cu
+
+/* PB_ButtonText (FUN_004dade0) is re-sent by the login movie's AS at
+   high frequency, resetting slot texts and legends each time, so
+   writing from Present always loses the race to the next render.
+   Detour it instead: on the login screen substitute our segments,
+   then restore our legends (it resets them to KEY_* at its tail).
+   Its prologue is `sub esp,0xa4` (6 bytes) — a clean detour point;
+   the trampoline runs the stolen bytes and jumps back. */
+typedef void (__fastcall *pb_buttontext_t)(void *, void *, const char *);
+static DWORD g_pb_trampoline;
+static BYTE g_pb_original[6];
+static int g_pb_hook_installed;
+static char g_pb_seg[320] = "TEXT_SELECT;TEXT_BACK;Delete;Switch field;Paste";
+
+static volatile LONG g_pb_hook_busy;
+
+static void __fastcall pb_buttontext_hook(void *self, void *dummy, const char *seg) {
+    pb_buttontext_t orig = NULL;
+    DWORD a = g_pb_trampoline;
+    int up;
+    memcpy(&orig, &a, sizeof orig);
+    up = login_screen_up();
+    /* While unfocused at the login screen, skip even the game's
+       own PB_ButtonText (GFx text layout per call, re-sent at high
+       frequency): at an uncapped present rate that alone pegged a
+       core (2026-12-12). The screen is not visible then and the AS
+       re-sends on refocus, so nothing is lost. */
+    if (up && !game_has_focus()) return;
+    /* Re-entrancy guard: the tail's GFx invokes can make the movie
+       call ButtonText again (notably on screen transitions — after
+       Enter/Continue at login the process once exploded into
+       ~99 spinning threads with no sign-in traffic sent,
+       2026-12-12). Nested calls run only the substitution. */
+    if (InterlockedExchange(&g_pb_hook_busy, 1)) {
+        orig(self, NULL, up ? g_pb_seg : seg);
+        return;
+    }
+    orig(self, NULL, up ? g_pb_seg : seg);
+    /* The login AS re-sends ButtonText at high frequency and the
+       tail below is a dozen GFx invokes. Skipping it on some calls
+       strobes the legends (the game's own tail resets them to
+       KEY_* each call), so run it on every call while focused —
+       the present rate is vsync-capped then. Skip only while
+       unfocused, when the rate can be uncapped and per-call invokes
+       pegged a core (2026-12-12); the next focused call reapplies. */
+    if (up && game_has_focus()) {
+        pb_set_legend(PB_BAR_X, "main.bar_mc.buttonX_mc.icon_mc", "Backspace");
+        pb_set_legend(PB_SKEW_X, "main.barskew_mc.buttonX_mc.icon_mc", "Backspace");
+        pb_set_legend(PB_BAR_START, "main.bar_mc.buttonSTART_mc.icon_mc", "Ctrl+V");
+        pb_set_legend(PB_SKEW_START, "main.barskew_mc.buttonSTART_mc.icon_mc", "Ctrl+V");
+        pb_icon_wide_x();
+        /* "Backspace" is wider than the generic key cap: stretch
+           the cap itself (a real Backspace key is wide) and keep
+           the legend at full size. */
+        pb_set_prop("main.bar_mc.buttonX_mc.icon_mc._xscale", 115);
+        pb_set_prop("main.barskew_mc.buttonX_mc.icon_mc._xscale", 115);
+        pb_set_prop("main.bar_mc.buttonX_mc.icon_mc.keyText_txt._xscale", 68);
+        pb_set_prop("main.barskew_mc.buttonX_mc.icon_mc.keyText_txt._xscale", 68);
+        pb_center_x_legend(PB_BAR_X, "main.bar_mc.buttonX_mc.icon_mc.keyText_txt", &g_pb_field_x_bar);
+        pb_center_x_legend(PB_SKEW_X, "main.barskew_mc.buttonX_mc.icon_mc.keyText_txt",
+                           &g_pb_field_x_skew);
+        pb_shift_x_text(PB_BAR_X, "main.bar_mc.buttonX_mc.text_txt", &g_pb_text_x_bar);
+        pb_shift_x_text(PB_SKEW_X, "main.barskew_mc.buttonX_mc.text_txt", &g_pb_text_x_skew);
+    }
+    InterlockedExchange(&g_pb_hook_busy, 0);
+}
+
+static void pb_hook_install(void) {
+    BYTE *target = (BYTE *)(UINT_PTR)0x004DADE0u;
+    BYTE *tramp;
+    DWORD old;
+    if (g_pb_hook_installed) return;
+    g_pb_trampoline =
+        (DWORD)(UINT_PTR)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!g_pb_trampoline) {
+        say("promptbar: trampoline alloc failed");
+        return;
+    }
+    tramp = (BYTE *)(UINT_PTR)g_pb_trampoline;
+    memcpy(g_pb_original, target, 6);
+    memcpy(tramp, target, 6);
+    tramp[6] = 0xE9;
+    *(LONG *)(tramp + 7) = (LONG)((target + 6) - (tramp + 11));
+    if (!VirtualProtect(target, 6, PAGE_EXECUTE_READWRITE, &old)) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        g_pb_trampoline = 0;
+        return;
+    }
+    target[0] = 0xE9;
+    *(LONG *)(target + 1) = (LONG)((BYTE *)pb_buttontext_hook - (target + 5));
+    VirtualProtect(target, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), target, 6);
+    g_pb_hook_installed = 1;
+    say("promptbar: PB_ButtonText hooked at %p", (void *)target);
+}
+
+static void pb_hook_remove(void) {
+    BYTE *target = (BYTE *)(UINT_PTR)0x004DADE0u;
+    DWORD old;
+    if (!g_pb_hook_installed) return;
+    /* Restore the icon scales and legend position we changed, so a
+       reload (or plain eject) starts from the movie's own state. */
+    {
+        DWORD pb = promptbar_object();
+        if (pb) *(DWORD *)(UINT_PTR)(pb + 0x324) &= ~0x1Cu; /* our mask bits */
+    }
+    pb_set_prop("main.bar_mc.buttonX_mc.icon_mc._xscale", 100);
+    pb_set_prop("main.barskew_mc.buttonX_mc.icon_mc._xscale", 100);
+    pb_set_prop("main.bar_mc.buttonX_mc.icon_mc.keyText_txt._xscale", 100);
+    pb_set_prop("main.barskew_mc.buttonX_mc.icon_mc.keyText_txt._xscale", 100);
+    if (g_pb_field_x_bar != -1e9f)
+        pb_set_prop("main.bar_mc.buttonX_mc.icon_mc.keyText_txt._x",
+                    (double)g_pb_field_x_bar + PB_FIELD_RESTORE_BIAS);
+    if (g_pb_field_x_skew != -1e9f)
+        pb_set_prop("main.barskew_mc.buttonX_mc.icon_mc.keyText_txt._x",
+                    (double)g_pb_field_x_skew + PB_FIELD_RESTORE_BIAS);
+    if (g_pb_text_x_bar != -1e9f)
+        pb_set_prop("main.bar_mc.buttonX_mc.text_txt._x",
+                    (double)g_pb_text_x_bar + PB_FIELD_RESTORE_BIAS);
+    if (g_pb_text_x_skew != -1e9f)
+        pb_set_prop("main.barskew_mc.buttonX_mc.text_txt._x",
+                    (double)g_pb_text_x_skew + PB_FIELD_RESTORE_BIAS);
+    if (VirtualProtect(target, 6, PAGE_EXECUTE_READWRITE, &old)) {
+        memcpy(target, g_pb_original, 6);
+        VirtualProtect(target, 6, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), target, 6);
+    }
+    VirtualFree((void *)(UINT_PTR)g_pb_trampoline, 0, MEM_RELEASE);
+    g_pb_trampoline = 0;
+    g_pb_hook_installed = 0;
+}
+
+/* Slot i's C++ text at promptbar +0x78 + i*0x88 + 4, printable prefix. */
+static void pb_slot_text(DWORD pb, int slot, char *buf, int max) {
+    char raw[64];
+    int n = max - 1 < (int)sizeof raw ? max - 1 : (int)sizeof raw;
+    if (!peek(pb + 0x78 + slot * 0x88 + 4, raw, n)) {
+        buf[0] = 0;
+        return;
+    }
+    int i = 0;
+    while (i < n && raw[i] >= 0x20 && raw[i] <= 0x7E) i++;
+    memcpy(buf, raw, i);
+    buf[i] = 0;
+}
+
+static int g_pb_applied, g_pb_logged;
+static char g_pb_saved[5][64];
+static char g_pb_saved_mask[16];
+static ULONGLONG g_pb_last_apply, g_pb_since;
+
+static void promptbar_drive(void) {
+    int up = g_visible && login_screen_up();
+    DWORD pb = up ? promptbar_object() : 0;
+    if (up && pb) {
+        ULONGLONG now = GetTickCount64();
+        /* Texts and legends are maintained by the PB_ButtonText
+           hook above (the login AS re-sends them constantly);
+           here we only save/restore the screen's own prompts,
+           show our slots (mask), and set the texts once so they
+           are right before the next AS call. */
+        if (!g_pb_since) g_pb_since = now;
+        pb_hook_install();
+        DWORD eff = word(pb + 0x324) | word(pb + 0x320);
+        int due = !g_pb_applied && now - g_pb_since >= 600;
+        if (g_pb_applied && (eff & 0x1C) != 0x1C) due = 1;
+        if (!due || now - g_pb_last_apply < 200) return;
+        g_pb_last_apply = now;
+        if (!g_pb_applied) {
+            char cur[5][64];
+            for (int i = 0; i < 5; i++) pb_slot_text(pb, i, cur[i], sizeof cur[i]);
+            for (int i = 0; i < 5; i++) strcpy(g_pb_saved[i], cur[i]);
+            snprintf(g_pb_saved_mask, sizeof g_pb_saved_mask, "%u", word(pb + 0x324));
+            /* Only rebuild the hook's segment string from the saved
+               A/B texts if AS had actually set them by save time;
+               on a fresh boot they can still be empty, which would
+               blank the game's BACK/SELECT labels. */
+            if (g_pb_saved[0][0] && g_pb_saved[1][0])
+                snprintf(g_pb_seg, sizeof g_pb_seg, "%s;%s;Delete;Switch field;Paste",
+                         g_pb_saved[0], g_pb_saved[1]);
+            g_pb_applied = 1;
+        }
+        pb_baron_direct(pb);
+        pb_set_slot(PB_BAR_X, "Delete");
+        pb_set_slot(PB_SKEW_X, "Delete");
+        pb_set_slot(PB_BAR_Y, "Switch field");
+        pb_set_slot(PB_SKEW_Y, "Switch field");
+        pb_set_slot(PB_BAR_START, "Paste");
+        pb_set_slot(PB_SKEW_START, "Paste");
+        pb_direct(0x004D9C90u, pb, eff | 0x1C, "Buttons");
+        pb_set_legend(PB_BAR_X, "main.bar_mc.buttonX_mc.icon_mc", "Backspace");
+        pb_set_legend(PB_SKEW_X, "main.barskew_mc.buttonX_mc.icon_mc", "Backspace");
+        pb_set_legend(PB_BAR_START, "main.bar_mc.buttonSTART_mc.icon_mc", "Ctrl+V");
+        pb_set_legend(PB_SKEW_START, "main.barskew_mc.buttonSTART_mc.icon_mc", "Ctrl+V");
+        pb_icon_wide_x();
+        pb_set_prop("main.bar_mc.buttonX_mc.icon_mc._xscale", 115);
+        pb_set_prop("main.barskew_mc.buttonX_mc.icon_mc._xscale", 115);
+        pb_set_prop("main.bar_mc.buttonX_mc.icon_mc.keyText_txt._xscale", 68);
+        pb_set_prop("main.barskew_mc.buttonX_mc.icon_mc.keyText_txt._xscale", 68);
+        pb_center_x_legend(PB_BAR_X, "main.bar_mc.buttonX_mc.icon_mc.keyText_txt", &g_pb_field_x_bar);
+        pb_center_x_legend(PB_SKEW_X, "main.barskew_mc.buttonX_mc.icon_mc.keyText_txt",
+                           &g_pb_field_x_skew);
+        pb_shift_x_text(PB_BAR_X, "main.bar_mc.buttonX_mc.text_txt", &g_pb_text_x_bar);
+        pb_shift_x_text(PB_SKEW_X, "main.barskew_mc.buttonX_mc.text_txt", &g_pb_text_x_skew);
+        if (!g_pb_logged) {
+            g_pb_logged = 1;
+            say("promptbar: login prompts on (320=%u 324=%u 328=%u 32c=%u)", word(pb + 0x320),
+                word(pb + 0x324), word(pb + 0x328), word(pb + 0x32C));
+        }
+        return;
+    }
+    g_pb_since = 0;
+    if (g_pb_applied) {
+        DWORD pb = promptbar_object();
+        if (pb) {
+            pb_set_slot(PB_BAR_X, g_pb_saved[2]);
+            pb_set_slot(PB_SKEW_X, g_pb_saved[2]);
+            pb_set_slot(PB_BAR_Y, g_pb_saved[3]);
+            pb_set_slot(PB_SKEW_Y, g_pb_saved[3]);
+            pb_set_slot(PB_BAR_START, g_pb_saved[4]);
+            pb_set_slot(PB_SKEW_START, g_pb_saved[4]);
+            /* PB_Buttons ignores a 0 mask, and the saved mask is
+               often 0 (the login screen's own effective mask rides
+               on +0x320): poke the field directly or our slots
+               stay visible on the next screen. Clear only our
+               three bits: a saved mask captured from a previous
+               session's leftover 31 must not resurrect them. */
+            *(DWORD *)(UINT_PTR)(pb + 0x324) =
+                (DWORD)strtoul(g_pb_saved_mask, NULL, 10) & ~0x1Cu;
+            pb_set_legend(PB_BAR_X, "main.bar_mc.buttonX_mc.icon_mc", "KEY_SPACE");
+            pb_set_legend(PB_SKEW_X, "main.barskew_mc.buttonX_mc.icon_mc", "KEY_SPACE");
+            pb_set_legend(PB_BAR_START, "main.bar_mc.buttonSTART_mc.icon_mc", "KEY_END");
+            pb_set_legend(PB_SKEW_START, "main.barskew_mc.buttonSTART_mc.icon_mc", "KEY_END");
+            pb_set_prop("main.bar_mc.buttonX_mc.icon_mc.keyText_txt._xscale", 100);
+            pb_set_prop("main.barskew_mc.buttonX_mc.icon_mc.keyText_txt._xscale", 100);
+            pb_set_prop("main.bar_mc.buttonX_mc.icon_mc._xscale", 100);
+            pb_set_prop("main.barskew_mc.buttonX_mc.icon_mc._xscale", 100);
+            if (g_pb_field_x_bar != -1e9f)
+                pb_set_prop("main.bar_mc.buttonX_mc.icon_mc.keyText_txt._x",
+                            (double)g_pb_field_x_bar + PB_FIELD_RESTORE_BIAS);
+            if (g_pb_field_x_skew != -1e9f)
+                pb_set_prop("main.barskew_mc.buttonX_mc.icon_mc.keyText_txt._x",
+                            (double)g_pb_field_x_skew + PB_FIELD_RESTORE_BIAS);
+            if (g_pb_text_x_bar != -1e9f)
+                pb_set_prop("main.bar_mc.buttonX_mc.text_txt._x",
+                            (double)g_pb_text_x_bar + PB_FIELD_RESTORE_BIAS);
+            if (g_pb_text_x_skew != -1e9f)
+                pb_set_prop("main.barskew_mc.buttonX_mc.text_txt._x",
+                            (double)g_pb_text_x_skew + PB_FIELD_RESTORE_BIAS);
+        }
+        g_pb_applied = 0;
+        g_pb_logged = 0;
+        say("promptbar: restored");
+    }
+}
+
 static void overlay(IDirect3DDevice9 *d) {
+    paste_drive();
+    promptbar_drive();
+    ks_poll();
     if (game_has_focus()) {
         if (key_pressed(VK_F8)) g_visible = !g_visible;
         if (key_pressed(VK_F7)) {
@@ -2840,6 +3722,9 @@ static void overlay(IDirect3DDevice9 *d) {
         }
         if (key_pressed(VK_F9)) g_zoom = (g_zoom + 1) % 5;
         if (key_pressed(VK_F10)) g_debug = !g_debug;
+        if (!g_paste_count && key_pressed('V') && (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+            !race_active_now())
+            paste_clipboard();
     }
     /* The throwaway device's vtable may not be the game's (fullscreen: it
        falls back to a reference device), so hook Reset on the device that
