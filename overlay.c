@@ -2490,15 +2490,15 @@ static void build(float W, float H) {
     int started = you && race_clock_running();
     int away = camera_away(you, (const float (*)[4])cam, has_camera);
     int finished = race_finished(you);
-    /* Whether the game is showing its own car-side HUD is the best signal we
-       have: it stops drawing that quad in every cinematic (intro, pause,
-       wreck, replay, results) and starts again when the race is back. Use it
-       when the movie is known, and the race's own state before that. */
-    int hidden;
-    if (g_movie_tex && g_game_hud_frame >= 0)
-        hidden = g_game_hud_frame < g_frames - 1;
-    else
-        hidden = !you || !live || !started || pause_menu_open() || you->wrecked || away || finished;
+    /* Hide from the race's own state, not from the game's car-side
+       HUD quad: that quad also stops in the rotated/front/bumper
+       cameras, where this HUD should stay visible (the player
+       switched the view, the race is on). Every state that should
+       hide it is explicit here: no race (live), before the start
+       (started), the pause menu (by its movie name), your wreck,
+       a camera cut away (replays/cinematics: away), the results
+       (finished). (Ported from the server mods copy's gate.) */
+    int hidden = !you || !live || !started || pause_menu_open() || you->wrecked || away || finished;
     hud_fade(hidden, started);
     /* Gone the same instant the game's own HUD goes; back over its fade.
        Without a car there is nothing to draw anyway. */
