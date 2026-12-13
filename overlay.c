@@ -2190,7 +2190,8 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
         rpm = e.rpm;
         revs = rpm > 1000 ? rpm : 1000;
     } else if (held || you->wrecked) {
-        float target = held ? 1000 + clampf(you->accel, 0, 1) * (max_rpm * 0.97f - 1000) : 1000;
+        float acc = you->accel > 0.02f ? clampf((you->accel - 0.02f) / 0.98f, 0, 1) : 0;
+        float target = held ? 1000 + acc * (max_rpm * 0.97f - 1000) : 1000;
         revs += (target - revs) * (target > revs ? 0.12f : 0.06f);
         rpm = revs;
     } else {
@@ -2199,10 +2200,13 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
     }
     float top = max_rpm; /* the rev limiter: the red zone fills when the engine hits it */
     float red = max_rpm * 0.9f;
-    float lit = clampf(rpm / top, 0, 1);
+    /* The engine idles at ~1000 rpm: the gauge's zero is idle, so
+       nothing lights until the revs rise past it. */
+    const float IDLE_RPM = 1000.0f;
+    float lit = clampf((rpm - IDLE_RPM) / (top - IDLE_RPM), 0, 1);
 
     /* Two zones of stripes, blue to the red line and red to the limiter */
-    float a_red = A0 + SWEEP * clampf(red / top, 0, 1), a_lit = A0 + SWEEP * lit, gap = 0.035f;
+    float a_red = A0 + SWEEP * clampf((red - IDLE_RPM) / (top - IDLE_RPM), 0, 1), a_lit = A0 + SWEEP * lit, gap = 0.035f;
     gauge_zone(cx, cy, R - band, R, A0, a_red - gap * 0.5f, a_lit, COL(47, 211, 245, 255), COL(47, 211, 245, 30),
                COL(47, 211, 245, 90), ui);
     gauge_zone(cx, cy, R - band, R, a_red + gap * 0.5f, A0 + SWEEP, a_lit,
@@ -2214,8 +2218,8 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
         COL(47, 211, 245, 70));
 
     /* Notches every 1000 rpm, no numbers */
-    for (int k = 0; k * 1000 <= (int)top; k++) {
-        float a = A0 + SWEEP * k * 1000.0f / top, c = cosf(a), sn = sinf(a);
+    for (int k = 1; k * 1000 <= (int)top; k++) {
+        float a = A0 + SWEEP * clampf((k * 1000.0f - IDLE_RPM) / (top - IDLE_RPM), 0, 1), c = cosf(a), sn = sinf(a);
         float r0 = R + 12 * ui, r1 = R + (k % 5 == 0 ? 24 : 19) * ui;
         line(L_FG, cx + c * r0, cy + sn * r0, cx + c * r1, cy + sn * r1, 3 * ui,
              k * 1000 > red ? COL(244, 63, 70, 200) : COL(47, 211, 245, 170));
