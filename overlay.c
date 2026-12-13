@@ -4509,6 +4509,8 @@ static void unhook(void) {
         }
         g_cursor_slots[ci] = NULL;
     }
+    boot_unhook_xinput();
+    bind_unhook();
     ui_uninstall();
     if (g_ad_state == 1) {
         BYTE *fn = (BYTE *)(UINT_PTR)AD_SELECTOR;

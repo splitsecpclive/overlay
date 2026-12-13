@@ -13,6 +13,7 @@
    advertises in its station URL. Off by default. */
 typedef int (WSAAPI *BindFn)(SOCKET, const struct sockaddr *, int);
 static BindFn g_bind_orig;
+static UINT_PTR *g_bind_slot; /* the patched IAT slot, for bind_unhook */
 static int g_tunnel_port;
 static int g_bind_hook_tried;
 
@@ -65,6 +66,7 @@ void maybe_hook_bind(void) {
                 if (slot == targets[i] && slot != (UINT_PTR)hook_bind) break;
             if (i == ntargets) continue;
             g_bind_orig = (BindFn)slot;
+            g_bind_slot = &ft->u1.Function;
             if (!VirtualProtect(&ft->u1.Function, sizeof ft->u1.Function, PAGE_READWRITE, &old)) {
                 say("bind hook: IAT not writable");
                 return;
@@ -76,5 +78,18 @@ void maybe_hook_bind(void) {
         }
     }
     say("bind hook: bind import not found (tunnel_port=%d)", g_tunnel_port);
+}
+
+/* Restore the patched bind IAT slot (called from unhook()): leaving
+   it pointing into an unloading copy crashes the next bind. */
+void bind_unhook(void) {
+    DWORD old;
+    if (!g_bind_slot || !g_bind_orig) return;
+    if (VirtualProtect(g_bind_slot, sizeof(UINT_PTR), PAGE_READWRITE, &old)) {
+        *g_bind_slot = (UINT_PTR)g_bind_orig;
+        VirtualProtect(g_bind_slot, sizeof(UINT_PTR), old, &old);
+        say("bind hook: IAT restored");
+    }
+    g_bind_slot = NULL;
 }
 

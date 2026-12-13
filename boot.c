@@ -299,6 +299,8 @@ static int boot_write_word(DWORD address, DWORD value) {
     return 1;
 }
 
+static int g_boot_title_hooked; /* title vtable slot 15 holds hook_title_update */
+
 static int boot_hook_title(void) {
     int i;
     for (i = 0; i < 400; ++i) {
@@ -317,6 +319,7 @@ static int boot_hook_title(void) {
                     GetLastError());
                 return 0;
             }
+            g_boot_title_hooked = 1;
             return 1;
         }
         Sleep(50);
@@ -414,6 +417,21 @@ static DWORD WINAPI boot_menu_watch(LPVOID unused) {
 static int g_xinput_hook_tried;
 static int g_boot_started;
 
+/* Every export-table and IAT entry patched below is recorded here so
+   boot_unhook_xinput can restore it: a taken-over or ejected copy
+   must not leave the XInput modules (or the exe's IAT) pointing into
+   unloaded code - the game's next pad poll would jump there. */
+static struct {
+    DWORD *eat;
+    DWORD orig_rva;
+} g_boot_eat[6];
+static int g_boot_eat_n;
+static struct {
+    UINT_PTR *slot;
+    UINT_PTR orig;
+} g_boot_iat[8];
+static int g_boot_iat_n;
+
 /* Patch the XInput module's own export table too: a game that resolves
    XInputGetState itself (by ordinal import or GetProcAddress into a
    variable) then still lands on the hook. The IAT patch in
@@ -457,6 +475,11 @@ static void boot_patch_exports(HMODULE mod, const char *name) {
         if (!VirtualProtect(&eat[ords[i]], sizeof(DWORD), PAGE_READWRITE, &old)) {
             say("[boot] %s export table not writable", entry);
             continue;
+        }
+        if (g_boot_eat_n < 6) {
+            g_boot_eat[g_boot_eat_n].eat = &eat[ords[i]];
+            g_boot_eat[g_boot_eat_n].orig_rva = rva;
+            g_boot_eat_n++;
         }
         eat[ords[i]] = (DWORD)(hook - (UINT_PTR)mod);
         VirtualProtect(&eat[ords[i]], sizeof(DWORD), old, &old);
@@ -541,6 +564,16 @@ void maybe_hook_xinput(void) {
                 say("[boot] XInput hook: IAT not writable");
                 return;
             }
+            {
+                int k, recorded = 0;
+                for (k = 0; k < g_boot_iat_n; k++)
+                    if (g_boot_iat[k].slot == (UINT_PTR *)&ft->u1.Function) recorded = 1;
+                if (!recorded && g_boot_iat_n < 8) {
+                    g_boot_iat[g_boot_iat_n].slot = (UINT_PTR *)&ft->u1.Function;
+                    g_boot_iat[g_boot_iat_n].orig = slot;
+                    g_boot_iat_n++;
+                }
+            }
             ft->u1.Function = want;
             VirtualProtect(&ft->u1.Function, sizeof ft->u1.Function, old, &old);
             say("[boot] XInput hook: %s hooked", want == (UINT_PTR)hook_xinput_get_state
@@ -548,6 +581,34 @@ void maybe_hook_xinput(void) {
                                                   : "XInputGetCapabilities");
         }
     }
+}
+
+/* Restore every XInput export-table and IAT entry patched above
+   (called from unhook()). Without this, unloading this copy leaves
+   the modules pointing at unloaded hook code. */
+void boot_unhook_xinput(void) {
+    DWORD old;
+    int i;
+    if (g_boot_title_hooked) {
+        boot_write_word(BOOT_TITLE_SLOT15, BOOT_TITLE_UPDATE_ORIG);
+        g_boot_title_hooked = 0;
+    }
+    g_boot_menu_active = 0; /* the watch thread exits at its next check */
+    for (i = 0; i < g_boot_eat_n; i++) {
+        if (VirtualProtect(g_boot_eat[i].eat, sizeof(DWORD), PAGE_READWRITE, &old)) {
+            *g_boot_eat[i].eat = g_boot_eat[i].orig_rva;
+            VirtualProtect(g_boot_eat[i].eat, sizeof(DWORD), old, &old);
+        }
+    }
+    for (i = 0; i < g_boot_iat_n; i++) {
+        if (VirtualProtect(g_boot_iat[i].slot, sizeof(UINT_PTR), PAGE_READWRITE, &old)) {
+            *g_boot_iat[i].slot = g_boot_iat[i].orig;
+            VirtualProtect(g_boot_iat[i].slot, sizeof(UINT_PTR), old, &old);
+        }
+    }
+    if (g_boot_eat_n || g_boot_iat_n) say("[boot] XInput hooks restored (%d exports, %d IAT)", g_boot_eat_n, g_boot_iat_n);
+    g_boot_eat_n = 0;
+    g_boot_iat_n = 0;
 }
 
 void maybe_boot_start(void) {

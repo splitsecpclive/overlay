@@ -45,9 +45,11 @@ void ks_poll(void);
 
 /* bindhook.c */
 void maybe_hook_bind(void);
+void bind_unhook(void);
 
 /* boot.c */
 void maybe_boot_start(void);
 void maybe_hook_xinput(void);
+void boot_unhook_xinput(void);
 
 #endif
