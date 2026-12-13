@@ -2388,6 +2388,71 @@ static int camera_away(const Car *you, const float (*cam)[4], int has_camera) {
     return now_away;
 }
 
+/* Clock/join probe for combined-lobby debugging (2026-12-13: the guest's
+   clock jumped back 13 s as a stand-in joined at the grid, then crashed).
+   While a race is live, sample every 500 ms: log slot joins/leaves by
+   vehicle identity, the local race time, and any slot whose race time
+   moves by more than the sample interval allows. */
+static void probe_log(const Car *cars, int count, const Car *you, int live) {
+    static ULONGLONG last;
+    static float prev_time[16];
+    static int prev_valid[16], present[16];
+    static DWORD vehicle[16];
+    static char names[16][33];
+    if (!live) {
+        last = 0;
+        memset(prev_valid, 0, sizeof prev_valid);
+        memset(present, 0, sizeof present);
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (last && now - last < 500) return;
+    last = now;
+    int seen[16] = {0};
+    for (int i = 0; i < count; i++) {
+        int s = cars[i].slot;
+        if (s < 0 || s >= 16) continue;
+        seen[s] = 1;
+        if (!present[s])
+            say("join: slot %d (%s) vehicle 0x%lx", s, cars[i].name[0] ? cars[i].name : "?",
+                (unsigned long)cars[i].vehicle);
+        else if (vehicle[s] != cars[i].vehicle || strcmp(names[s], cars[i].name))
+            say("join: slot %d (%s) vehicle changed 0x%lx -> 0x%lx", s,
+                cars[i].name[0] ? cars[i].name : "?", (unsigned long)vehicle[s],
+                (unsigned long)cars[i].vehicle);
+        present[s] = 1;
+        vehicle[s] = cars[i].vehicle;
+        strcpy(names[s], cars[i].name);
+    }
+    for (int s = 0; s < 16; s++)
+        if (present[s] && !seen[s]) {
+            say("leave: slot %d (%s)", s, names[s][0] ? names[s] : "?");
+            present[s] = 0;
+            prev_valid[s] = 0;
+            names[s][0] = 0;
+        }
+    Progress pr[16];
+    int n = read_progress(pr, 16);
+    float mine = (you && you->slot >= 0 && you->slot < n) ? pr[you->slot].time : 0.0f;
+    say("probe: cars=%d slots=%d race_t=%.3f", count, n, (double)mine);
+    for (int i = 0; i < n; i++) {
+        float t = pr[i].time;
+        if (!isfinite(t) || t < 0) {
+            prev_valid[i] = 0;
+            continue;
+        }
+        if (prev_valid[i]) {
+            float d = t - prev_time[i];
+            if (d < -0.05f || d > 1.5f)
+                say("clock jump: slot %d time %.3f -> %.3f (%+.3fs) laps=%d dist=%.1f", i,
+                    (double)prev_time[i], (double)t, (double)d, pr[i].laps,
+                    (double)pr[i].distance);
+        }
+        prev_time[i] = t;
+        prev_valid[i] = 1;
+    }
+}
+
 static void build(float W, float H) {
     for (int i = 0; i < L_COUNT; i++) g_layers[i].n = 0;
     g_replace_count = 0;
@@ -2459,6 +2524,7 @@ static void build(float W, float H) {
         else
             sentinel_lap(-1, 0);
     }
+    probe_log(cars, count, you, live);
     /* Your car's state words as they change, to learn what a wreck that the
        overlay misses (a survival bomb, say) looks like. */
     {
