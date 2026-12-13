@@ -156,6 +156,13 @@ takes over. An installed release `dinput8.dll` or `.asi` still prevents an
 injection. Injecting the same file path again does nothing, because Windows
 returns the already-loaded module; use a fresh copy with a new name, as above.
 
+When the game runs under a debugger, inject only once it has reached the
+main menu and settled: injecting during startup, while shader compilation
+is still loading `d3dcompiler_42.dll` repeatedly, races the debugger's
+thread suspension and trips the game's heap checks (`HEAP: Free Heap block
+modified after it was freed`, game frozen at the debugger prompt - seen
+2026-12-13). At a stable menu the same injection is clean.
+
 Keys, while the game has focus: **F7** switches the speed between km/h and
 mph (kept in `overlay.ini` as `units`); **F8** shows or hides the HUD; **F9**
 zooms the map (60, 150, 300, 600, 1200 m of road in view; 300 by default);
