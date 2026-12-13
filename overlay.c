@@ -3032,10 +3032,19 @@ static int race_active_now(void) {
 static void type_scan(WORD scan, int up) {
     INPUT in = {0};
     in.type = INPUT_KEYBOARD;
-    in.ki.wScan = scan;
     in.ki.dwFlags = KEYEVENTF_SCANCODE | (up ? KEYEVENTF_KEYUP : 0);
+    /* Extended keys (right Alt/Ctrl, arrows, ...) come back from
+       MapVirtualKeyEx with the 0xE000 marker; SendInput wants the
+       plain scan code plus KEYEVENTF_EXTENDEDKEY for those. */
+    if (scan & 0xE000) {
+        in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        in.ki.wScan = (WORD)(scan & 0xFF);
+    } else {
+        in.ki.wScan = scan;
+    }
     SendInput(1, &in, sizeof in);
 }
+
 
 /* Paste the clipboard into the focused text field as synthesized
    keys: the login movie takes no WM_PASTE, and typing a password
@@ -3049,7 +3058,7 @@ static void type_scan(WORD scan, int up) {
 typedef struct {
     WORD scan;
     int shift;
-    int altgr; /* Ctrl+Alt held with the key (e.g. $ on the hu layout) */
+    int altgr; /* right Alt held with the key (e.g. $ on the hu layout) */
 } PasteKey;
 /* The whole paste goes out as a burst of key events inside a
    single Present (verified 2026-12-12: the game's keyboard path
@@ -3061,7 +3070,7 @@ static PasteKey g_paste_keys[32];
 static int g_paste_count, g_paste_index, g_paste_phase; /* 0: modifiers down, 1: key down, 2: key up, 3: gap */
 static int g_paste_shift_down, g_paste_char_down, g_paste_altgr_down, g_paste_delay;
 static long g_paste_frame, g_paste_until_frame, g_paste_delay_since_frame;
-static WORD g_paste_shift_scan, g_paste_ctrl_scan, g_paste_alt_scan;
+static WORD g_paste_shift_scan, g_paste_altgr_scan;
 
 static void paste_clipboard(void) {
     char text[64];
@@ -3087,8 +3096,11 @@ static void paste_clipboard(void) {
     CloseClipboard();
     HKL layout = GetKeyboardLayout(0);
     g_paste_shift_scan = (WORD)MapVirtualKeyExA(VK_SHIFT, MAPVK_VK_TO_VSC_EX, layout);
-    g_paste_ctrl_scan = (WORD)MapVirtualKeyExA(VK_CONTROL, MAPVK_VK_TO_VSC_EX, layout);
-    g_paste_alt_scan = (WORD)MapVirtualKeyExA(VK_MENU, MAPVK_VK_TO_VSC_EX, layout);
+    /* AltGr is the physical right-Alt key (extended scan, E0 38), not
+       a left Ctrl+Alt chord: the game reads DirectInput codes and
+       swallows left Ctrl/Alt chords in text fields, which used to
+       drop every AltGr character ($ and * on the hu layout). */
+    g_paste_altgr_scan = (WORD)MapVirtualKeyExA(VK_RMENU, MAPVK_VK_TO_VSC_EX, layout);
     g_paste_count = 0;
     {
         char skipped[40];
@@ -3101,14 +3113,22 @@ static void paste_clipboard(void) {
             int altgr = 0;
             if (c < 0x20 || c > 0x7E) continue;
             scan = VkKeyScanExA(c, layout);
-            if (scan < 0) { if (sk < (int)sizeof skipped - 1) skipped[sk++] = (char)c; continue; }
-            mods = HIBYTE(scan);
-            /* AltGr characters report Ctrl+Alt (6, plus Shift = 7):
-               type those with Ctrl+Alt held. A lone Ctrl or Alt
-               modifier is a control combination, not a character. */
-            if ((mods & 6) == 6) altgr = 1;
-            else if (mods & 6) { if (sk < (int)sizeof skipped - 1) skipped[sk++] = (char)c; continue; }
-            vk = LOBYTE(scan);
+            if (scan < 0) {
+                /* Wine's VkKeyScanEx fails for ( ) on the US layout;
+                   fall back to their US positions. */
+                if (c == '(') { vk = '9'; mods = 1; }
+                else if (c == ')') { vk = '0'; mods = 1; }
+                else { if (sk < (int)sizeof skipped - 1) skipped[sk++] = (char)c; continue; }
+            } else {
+                mods = HIBYTE(scan);
+                /* AltGr characters report Ctrl+Alt (6, plus Shift = 7):
+                   type those with right Alt held (see above). A lone
+                   Ctrl or Alt modifier is a control combination, not a
+                   character. */
+                if ((mods & 6) == 6) altgr = 1;
+                else if (mods & 6) { if (sk < (int)sizeof skipped - 1) skipped[sk++] = (char)c; continue; }
+                vk = LOBYTE(scan);
+            }
             sc = (WORD)MapVirtualKeyExA(vk, MAPVK_VK_TO_VSC_EX, layout);
             if (!sc) { if (sk < (int)sizeof skipped - 1) skipped[sk++] = (char)c; continue; }
             g_paste_keys[g_paste_count].scan = sc;
@@ -3146,10 +3166,7 @@ static void paste_drive(void) {
         k = &g_paste_keys[g_paste_index];
         if (g_paste_char_down) type_scan(k->scan, 1);
         if (g_paste_shift_down) type_scan(g_paste_shift_scan, 1);
-        if (g_paste_altgr_down) {
-            type_scan(g_paste_ctrl_scan, 1);
-            type_scan(g_paste_alt_scan, 1);
-        }
+        if (g_paste_altgr_down) type_scan(g_paste_altgr_scan, 1);
         g_paste_count = 0;
         g_paste_phase = 0;
         g_paste_char_down = g_paste_shift_down = g_paste_altgr_down = g_paste_delay = 0;
@@ -3178,18 +3195,12 @@ static void paste_drive(void) {
     /* Burst: every queued key event now, in this one frame. */
     while (g_paste_index < g_paste_count) {
         k = &g_paste_keys[g_paste_index++];
-        if (k->altgr) {
-            type_scan(g_paste_ctrl_scan, 0);
-            type_scan(g_paste_alt_scan, 0);
-        }
+        if (k->altgr) type_scan(g_paste_altgr_scan, 0);
         if (k->shift) type_scan(g_paste_shift_scan, 0);
         type_scan(k->scan, 0);
         type_scan(k->scan, 1);
         if (k->shift) type_scan(g_paste_shift_scan, 1);
-        if (k->altgr) {
-            type_scan(g_paste_ctrl_scan, 1);
-            type_scan(g_paste_alt_scan, 1);
-        }
+        if (k->altgr) type_scan(g_paste_altgr_scan, 1);
     }
     g_paste_count = 0;
     g_paste_phase = 0;
