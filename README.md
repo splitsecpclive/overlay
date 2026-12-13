@@ -158,9 +158,13 @@ with `vswhere`, or set `VSDEVCMD` to its `VsDevCmd.bat`). The game, and so the
 DLL, is 32-bit. `build.cmd` writes `build\x86\dinput8.dll` and
 `build\x86\splitsecpclive-overlay.asi` (the release builds for players) and
 `build\x86\overlay.dll`, a development build that can replace a running
-injected copy. `eject.exe` is built too. Pushes to `main` are built by GitHub
-Actions; release-please keeps a release pull request from the Conventional
-Commits, and merging it publishes a release with the zip.
+injected copy, plus `splitsecpclive-overlay-dev.asi`, the same development
+build for an ASI-loader install, and `asi-loader-dinput8.dll`, a minimal
+local ASI loader (named `dinput8.dll` next to the game, it loads the
+`.asi` files beside the exe). `eject.exe` is built too. Pushes to `main`
+are built by GitHub Actions; release-please keeps a release pull request
+from the Conventional Commits, and merging it publishes a release with
+the zip.
 
 Development builds only (`overlay.dll`): **F9** toggles auto route switch
 (no HUD prompt). Route switch is an L2 powerplay, so while on it taps
@@ -195,8 +199,11 @@ build\x86\eject.exe <pid>      unloads the running one
 A new development copy from a different path replaces the running one: it
 signals the old copy to unload, waits for it to release the instance, and
 takes over. An installed release `dinput8.dll` or `.asi` still prevents an
-injection. Injecting the same file path again does nothing, because Windows
-returns the already-loaded module; use a fresh copy with a new name, as above.
+injection (swap those by restarting onto the new file), but with the
+development `.asi` installed through the ASI loader a fresh injection
+takes over live, no restart and no eject needed. Injecting the same file
+path again does nothing, because Windows returns the already-loaded
+module; use a fresh copy with a new name, as above.
 
 When the game runs under a debugger, inject only once it has reached the
 main menu and settled: injecting during startup, while shader compilation
