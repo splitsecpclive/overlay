@@ -4,8 +4,7 @@
  * Players put it next to SplitSecond.exe as dinput8.dll: the game loads it
  * at start, and it passes the DirectInput calls on to the system's own
  * dinput8.dll (dinput8.def, the end of this file). For development it can
- * also be injected into a running game (the server repository's
- * mods/telemetry-log has inject_pid.exe):
+ * also be injected into a running game (inject_pid.exe, built here):
  *
  *   inject_pid.exe <pid> overlay.dll        (eject.exe <pid> to unload)
  *

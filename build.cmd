@@ -1,7 +1,7 @@
 @echo off
 rem Builds build\x86\overlay.dll (to inject while developing) and the same DLL
 rem as build\x86\dinput8.dll (for players), splitsecpclive-overlay.asi (for an
-rem ASI loader), and eject.exe. Needs Visual Studio
+rem ASI loader), eject.exe and inject_pid.exe. Needs Visual Studio
 rem with the C++ tools; VSDEVCMD may point at its VsDevCmd.bat.
 setlocal
 if not defined VSDEVCMD (
@@ -27,5 +27,7 @@ if errorlevel 1 exit /b 1
 link /nologo /DLL "%OUT%\overlay-release.obj" /OUT:"%OUT%\splitsecpclive-overlay.asi" /NOIMPLIB /NOEXP
 if errorlevel 1 exit /b 1
 cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS "%HERE%eject.c" /Fo:"%OUT%\\" /Fe:"%OUT%\eject.exe"
+if errorlevel 1 exit /b 1
+cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS "%HERE%inject_pid.c" /Fo:"%OUT%\\" /Fe:"%OUT%\inject_pid.exe"
 if errorlevel 1 exit /b 1
 dir /b "%OUT%"
