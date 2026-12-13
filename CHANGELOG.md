@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.6.0](https://github.com/splitsecpclive/overlay/compare/v0.5.0...v0.6.0) (2026-12-13)
+
+
+### Features
+
+* log race-clock jumps and slot joins while a race is live ([ca92ab5](https://github.com/splitsecpclive/overlay/commit/ca92ab5782e58195971ce638554f3bc81bd51516))
+* **overlay:** auto-drive, menu cursor, power logging, dev route-switch hook ([2290f57](https://github.com/splitsecpclive/overlay/commit/2290f575e9d9ef2b2f32424321b41d445c40e2e6))
+* **overlay:** eject unloads the release dinput8 copy too ([ead70f2](https://github.com/splitsecpclive/overlay/commit/ead70f28448e99576938d217912aa17216cb1f07))
+* **overlay:** port login paste, prompt-bar hints and confident local-car detection ([5829fdd](https://github.com/splitsecpclive/overlay/commit/5829fdd6957937d4ab0d5a1fc56c700331fa1ee0))
+
+
+### Bug Fixes
+
+* **overlay:** keep the HUD up in rotated cameras; hide by race state ([ca0d4e4](https://github.com/splitsecpclive/overlay/commit/ca0d4e4e0240c8ec0f3d9446c6268141d4bd0cfc))
+* **overlay:** sentinel laps read as lap 0 once the race timer runs ([f444eeb](https://github.com/splitsecpclive/overlay/commit/f444eeb031b036c181007ff2bd45cb0be650acdd))
+
 ## [0.5.0](https://github.com/splitsecpclive/overlay/compare/v0.4.0...v0.5.0) (2026-12-11)
 
 
