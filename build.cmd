@@ -18,16 +18,20 @@ set HERE=%~dp0
 set OUT=%HERE%build\x86
 if not exist "%OUT%" mkdir "%OUT%"
 rem Development build: injected overlay.dll, with live replacement support.
-cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /DOVERLAY_DEV /LD "%HERE%overlay.c" /Fo:"%OUT%\overlay-dev.obj" /Fe:"%OUT%\overlay.dll" /link /DEF:"%HERE%dinput8.def"
+for %%f in (overlay paste bindhook boot proxy) do cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /DOVERLAY_DEV /c "%HERE%%%f.c" /Fo:"%OUT%\dev-%%f.obj" || exit /b 1
+link /nologo /DLL "%OUT%\dev-overlay.obj" "%OUT%\dev-paste.obj" "%OUT%\dev-bindhook.obj" "%OUT%\dev-boot.obj" "%OUT%\dev-proxy.obj" /OUT:"%OUT%\overlay.dll" /DEF:"%HERE%dinput8.def"
 if errorlevel 1 exit /b 1
-rem Release build: dinput8.dll, and the same object without the DirectInput
+rem Release build: dinput8.dll, and the same objects without the DirectInput
 rem exports for an ASI loader; neither needs runtime replacement.
-cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /LD "%HERE%overlay.c" /Fo:"%OUT%\overlay-release.obj" /Fe:"%OUT%\dinput8.dll" /link /DEF:"%HERE%dinput8.def"
+for %%f in (overlay paste bindhook boot proxy) do cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /c "%HERE%%%f.c" /Fo:"%OUT%\rel-%%f.obj" || exit /b 1
+link /nologo /DLL "%OUT%\rel-overlay.obj" "%OUT%\rel-paste.obj" "%OUT%\rel-bindhook.obj" "%OUT%\rel-boot.obj" "%OUT%\rel-proxy.obj" /OUT:"%OUT%\dinput8.dll" /DEF:"%HERE%dinput8.def"
 if errorlevel 1 exit /b 1
-link /nologo /DLL "%OUT%\overlay-release.obj" /OUT:"%OUT%\splitsecpclive-overlay.asi" /NOIMPLIB /NOEXP
+link /nologo /DLL "%OUT%\rel-overlay.obj" "%OUT%\rel-paste.obj" "%OUT%\rel-bindhook.obj" "%OUT%\rel-boot.obj" "%OUT%\rel-proxy.obj" /OUT:"%OUT%\splitsecpclive-overlay.asi" /NOIMPLIB /NOEXP
 if errorlevel 1 exit /b 1
 cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS "%HERE%eject.c" /Fo:"%OUT%\\" /Fe:"%OUT%\eject.exe"
 if errorlevel 1 exit /b 1
 cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS "%HERE%inject_pid.c" /Fo:"%OUT%\\" /Fe:"%OUT%\inject_pid.exe"
+if errorlevel 1 exit /b 1
+cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /LD "%HERE%drain.c" /Fo:"%OUT%\\" /Fe:"%OUT%\drain.dll" /link /NOIMPLIB
 if errorlevel 1 exit /b 1
 dir /b "%OUT%"

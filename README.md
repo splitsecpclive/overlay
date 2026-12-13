@@ -5,7 +5,7 @@ standings with gaps, and a rev gauge with gear and speed. It reads the game's
 memory and draws over its picture; it changes nothing in the game and sends
 nothing anywhere.
 
-![The HUD in a race, drifting: standings top left, the map bottom left, the rev gauge bottom right](docs/race.jpg)
+![The HUD in a race at speed: standings top left, the map bottom left, the rev gauge bottom right](docs/race.jpg)
 
 | On a straight, a power play ahead | In traffic at the start |
 |---|---|
@@ -24,7 +24,11 @@ exclusive fullscreen, at the resolution it is set to. The game has no
 windowed mode of its own, and in exclusive fullscreen an alt-tab can freeze
 it for good, with or without this overlay; in the window, alt-tab is an
 ordinary switch. `borderless=0` in `overlay.ini` (next to the DLL) turns this
-off.
+off. The window never retakes the front on loads or resets - only when a race
+starts, as its input capture resumes - and outside races the mouse cursor is
+left alone: visible and free to click away with, hiding itself after a few
+seconds still over the game window (`cursor_idle_ms`) and returning on any
+move.
 
 Changing the resolution in the game's options works in that window too: the
 display mode is never switched, so other monitors are not disturbed. (The
@@ -35,15 +39,41 @@ To remove it, delete `dinput8.dll` (and `overlay.ini`, `overlay.log`) from
 that folder. The game loads it as its DirectInput DLL and the overlay passes
 those calls on to Windows' own, so controls work as before.
 
+At boot the overlay skips the intro movies and passes the title screen's
+Press Start by itself, along the game's own paths (a tap of A on pad 0 while
+the boot movies run, then the same step the game takes on a Start press), so
+the main menu is there in seconds with nothing pressed. The taps stop at
+your first own button or key press. `skip_intro=0` and `boot_to_menu=0` in
+`overlay.ini` turn each off (see Settings). This part is adapted from
+[Back on Air](https://github.com/xenophobentx/back-on-air) under the MIT
+licence; see `NOTICE`.
+
+On the online sign-in screen, **Ctrl+V** pastes the clipboard into the name
+or password field that has focus (the game's 16-character limit applies, and
+the field is cleared first, so a shorter paste replaces what was typed).
+This types through the keyboard, so characters that need AltGr on the
+current layout work too.
+
 If another mod already uses a `dinput8.dll` (an ASI loader, say), use
 `splitsecpclive-overlay.asi` from the zip instead: put it where that loader
 looks for `.asi` files (the game's folder, or its `scripts` or `plugins`
 folder) and leave our `dinput8.dll` out. With both installed by mistake, only
 one copy runs.
 
-Keys: **F7** km/h or mph, **F8** HUD on or off, **F9** map zoom, **F10**
-debug view; the HUD shows each key beside what it changes, as key caps in
-the game's own style. The map works on every track: it is drawn from the game's own
+Keys: **F7** km/h or mph, **F8** HUD on or off, **F10**
+debug view, **F11** auto-drive (the game's own AI drives your car, as it
+does in its scripted sequences; kept in `overlay.ini` as `autodrive` and
+across restarts and races, until F11 again or any steering input; your
+powerplay fire buttons still work while it drives;
+signalled by a cyan ring sweeping round the map and an
+"AUTO-DRIVE ON" line along the bottom of the map, under your car marker
+and above the prompt (the F11 prompt itself always reads "AUTODRIVE"),
+with the road pale cyan. Released builds never engage
+it in an online race. When the game itself puts its AI on your car that
+line reads "AI DRIVING" with a grey ring and a grey road, and neither
+F11 nor steering can take the car back until the game hands it over);
+the HUD shows each key beside what it changes, as key caps in the game's
+own style. The map works on every track: it is drawn from the game's own
 track data.
 
 ## What it shows
@@ -78,13 +108,16 @@ animations and the power level are exactly the game's.
   `cLaps+0x8C`; both match the game's own HUD), race time, a bar with
   every car's progress along the lap, and the live standings with each car's
   gap to you (metres, or yards and miles with mph; laps past a lap; + behind
-  you, - ahead).
-- **Bottom left: a map**, a zoomed-out chase view from behind and above your
+  you, - ahead). Car colours are the map's everywhere: grey AI, pink
+  players, yellow unnamed drones.
+- **Bottom left: a circular map with a flat bottom** (Forza-style, the key
+  prompts fitted under the flat), a zoomed-out chase view from behind and above your
   car, turned with the game camera (looking left, right or back turns it too), with no panel behind it and faded out
-  towards its sides: the road from the game's own AI track graph (its nodes,
+  towards its sides. Its zoom follows speed: near at a standstill, easing
+  out to far at 200 mph. The road from the game's own AI track graph (its nodes,
   their headings and widths, joined by smooth curves; only the sections open
   now; one that opened and closed again in this race, such as a shortcut,
-  stays in grey), the other cars as hexagons (grey AI, pink players and
+  stays in borderless grey), the other cars as hexagons (grey AI, pink players and
   yellow unnamed drone cars in the tutorial and survival; every marker has a
   black rim, and so does your chevron; staged drones below the track are
   hidden until they are placed on it), and you as a chevron;
@@ -129,6 +162,15 @@ injected copy. `eject.exe` is built too. Pushes to `main` are built by GitHub
 Actions; release-please keeps a release pull request from the Conventional
 Commits, and merging it publishes a release with the zip.
 
+Development builds only (`overlay.dll`): **F9** toggles auto route switch
+(no HUD prompt). Route switch is an L2 powerplay, so while on it taps
+RShift - but only while the game's own route-switch prompt is showing
+(the overlay hooks the HUD show-message call that puts that prompt up):
+handy for bringing on a route change on demand (Downtown, say) and
+watching the map follow, with the flipped sections in `overlay.log`.
+That log also records your power level changes in every build
+(`power level N (amount ...)`).
+
 For development, an `overlay-track.bin` next to the DLL replaces the game's
 track graph on the map with the website's Downtown reconstruction (the road
 edges from where cars drove; a live map from the server is planned instead).
@@ -164,9 +206,10 @@ modified after it was freed`, game frozen at the debugger prompt - seen
 2026-12-13). At a stable menu the same injection is clean.
 
 Keys, while the game has focus: **F7** switches the speed between km/h and
-mph (kept in `overlay.ini` as `units`); **F8** shows or hides the HUD; **F9**
-zooms the map (60, 150, 300, 600, 1200 m of road in view; 300 by default);
-**F10** turns the debug layer on and off. It logs to `build\x86\overlay.log`.
+mph (kept in `overlay.ini` as `units`); **F8** shows or hides the HUD;
+**F10** turns the debug layer on and off. The map zoom follows speed by
+itself (60 m of road in view at a standstill, 600 m at 200 mph). It logs
+to `build\x86\overlay.log`.
 
 Settings, in `build\x86\overlay.ini` (read every 30 frames):
 
@@ -176,6 +219,19 @@ lead=0.033        seconds to move cars along their velocity (they trail the pict
 width_scale=0.5   each road edge is the node width times this from the centre
 borderless=1      run in a borderless window, not exclusive fullscreen (read
                   once, when the game creates its device)
+free_cursor=1     outside races the mouse is a normal cursor (visible,
+                  uncaptured and not centred by the game, which otherwise
+                  locks it in menus too; inside races the game's own
+                  capture applies)
+cursor_idle_ms=3000 hide that cursor over the game window after this long
+                  still (0 = off; any move, or leaving the game, brings
+                  it back)
+skip_intro=1      tap A on pad 0 to skip the boot movies (on by default;
+                  stopped by your first own input, and after 60 s)
+boot_to_menu=1    pass the title screen's Press Start (on by default,
+                  follows skip_intro when unset; stopped by your first own
+                  input or once the main menu is reached)
+autodrive=0       F11's toggle, kept across runs like units
 ```
 
 Creating `build\x86\capture.request` makes the overlay save the next finished

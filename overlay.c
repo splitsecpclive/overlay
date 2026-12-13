@@ -24,12 +24,13 @@
  *                      instead of the game's own track graph
  * Log: overlay.log next to the DLL.
  *
- * Keys: F8 shows or hides the overlay, F9 zooms the map, F10 turns the
- * full-screen projection off and on.
+ * Keys: F8 shows or hides the overlay, F10 turns the full-screen
+ * projection off and on. The map zoom follows speed by itself.
  */
 #define CINTERFACE
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
 #include <d3d9.h>
 #include <math.h>
@@ -37,26 +38,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <intrin.h>
 
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "ws2_32.lib")
 
-/* ---- Game addresses (docs/game-internals.md) ---------------------------- */
+#include "overlay_internal.h"
 
-#define RUN_STATE 0x00D66B14u
-#define RUN_STATE_VTABLE 0x00BA36A4u
-#define HANDLING_TABLE 0x00D6A04Cu
-#define HANDLING_STRIDE 0xFA8u
-#define CAMERA_MANAGER 0x00D67710u
-#define CAMERA_VIEW 0x430u
+static void overlay(IDirect3DDevice9 *d);
 
 /* ---- Logging ------------------------------------------------------------- */
 
 static HMODULE g_module;
-static char g_dir[MAX_PATH];
+char g_dir[MAX_PATH];
 static FILE *g_log;
 
-static void say(const char *fmt, ...) {
+void say(const char *fmt, ...) {
     if (!g_log) return;
     SYSTEMTIME t;
     GetLocalTime(&t);
@@ -71,7 +69,7 @@ static void say(const char *fmt, ...) {
 
 /* ---- Reading the game's memory ------------------------------------------ */
 
-static int peek(DWORD address, void *out, size_t size) {
+int peek(DWORD address, void *out, size_t size) {
     if (address < 0x10000) return 0;
     __try {
         memcpy(out, (const void *)(UINT_PTR)address, size);
@@ -81,13 +79,15 @@ static int peek(DWORD address, void *out, size_t size) {
     }
 }
 
-static DWORD word(DWORD address) {
+DWORD word(DWORD address) {
     DWORD value = 0;
     return peek(address, &value, 4) ? value : 0;
 }
 
 typedef struct {
     int slot, local, ai, handling, drifting;
+    DWORD player; /* player record (0 for drone cars with none) */
+    BYTE flags;   /* player record +0x6C, the control-mode byte */
     int wrecked; /* handling +0xF60 is 2 from a wreck to the respawn, 1 from a survival
                     bomb; your vehicle +0x67C also leaves 0x1D through the crash cinematic */
     int car_state, car_state2; /* +0xF60 and +0xF64, logged as they change */
@@ -106,11 +106,13 @@ static int finite3(const float *v) {
     return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]);
 }
 
-static int read_car(Car *c, DWORD v, int slot, int local, int ai, DWORD player, DWORD handling) {
+static int read_car(Car *c, DWORD v, int slot, int local, int ai, DWORD player, BYTE flags, DWORD handling) {
     memset(c, 0, sizeof *c);
     c->slot = slot;
     c->local = local;
     c->ai = ai;
+    c->player = player;
+    c->flags = flags;
     c->vehicle = v;
     if (player) {
         if (!peek(player + 0x78, c->name, 32)) c->name[0] = 0;
@@ -173,7 +175,7 @@ static int read_cars(Car *cars, int max) {
         if (!player || !table || slot > 15 || !peek(player + 0x6C, &flags, 1)) continue;
         DWORD v = word(table + 4 + 4 * slot);
         if (!v) continue;
-        if (read_car(&cars[n], v, (int)slot, !(flags & 0x10), (flags & 0x08) != 0, player, handling)) n++;
+        if (read_car(&cars[n], v, (int)slot, !(flags & 0x10), (flags & 0x08) != 0, player, flags, handling)) n++;
     }
     /* Every car of the race is in the group, also the drone cars of the
        tutorial and survival, which have no player updater and so no name. */
@@ -186,7 +188,7 @@ static int read_cars(Car *cars, int max) {
             if (!v) continue;
             for (int j = 0; j < n; j++)
                 if (cars[j].vehicle == v) seen = 1;
-            if (!seen && read_car(&cars[n], v, (int)slot, 0, 1, 0, handling)) n++;
+            if (!seen && read_car(&cars[n], v, (int)slot, 0, 1, 0, 0, handling)) n++;
         }
     }
     return n;
@@ -196,6 +198,8 @@ static int read_cars(Car *cars, int max) {
 typedef struct {
     int laps, total_laps;
     float distance, lap_length, time;
+    float power; /* cPowerBarOutput +8: power amount, 0..100 (-1 unknown) */
+    int power_level; /* amount in thirds: 0..3 (-1 unknown) */
 } Progress;
 
 static int read_progress(Progress *out, int max) {
@@ -215,6 +219,20 @@ static int read_progress(Progress *out, int max) {
         DWORD track = player ? word(player + 0xB0) : 0;
         DWORD output = track ? word(track + 0x2C) : 0; /* cTrackLogicOutput */
         DWORD laps = player ? word(player + 0xB4) : 0; /* cLaps */
+        /* Power: the cPowerBar component at L+0xD0, its output at +0x2C
+           (amount float at +8, clamped 0..100 in its update 0x43D0F0;
+           a level is a third of that range). */
+        p->power = -1;
+        p->power_level = -1;
+        if (player) {
+            DWORD pb = word(player + 0xD0), pbo = pb && word(pb) == 0x00BA8644u ? word(pb + 0x2C) : 0;
+            float amt;
+            if (pbo && word(pbo) == 0x00BA8680u && peek(pbo + 8, &amt, 4) && isfinite(amt) &&
+                amt >= -1.0f && amt <= 200.0f) {
+                p->power = amt;
+                p->power_level = amt < 33.34f ? 0 : amt < 66.68f ? 1 : amt < 99.9f ? 2 : 3;
+            }
+        }
         if (!output || word(output) != 0x00BA7AB4u || !laps || word(laps) != 0x00BA8DE8u) continue;
         if (!peek(output + 0x24, &p->distance, 4) || !peek(output + 0x2C, &p->lap_length, 4) ||
             !peek(laps + 0x3C, &p->laps, 4) || !peek(laps + 0x8C, &p->total_laps, 4) ||
@@ -342,6 +360,8 @@ typedef struct {
 } Layer;
 static Layer g_layers[L_COUNT];
 static RECT g_map_rect, g_label_bounds;
+static float g_map_cut_y = 1e9f; /* screen y of the map disc's flat bottom
+                                    (build(): the chord the prompts sit under) */
 /* Vertex ranges of L_MAP drawn without blending into the map's render
    target: the road's surface, which replaces the edges under it (only its
    outline stays) and stays see-through. Colours there are premultiplied. */
@@ -892,22 +912,17 @@ static float glow_text(float x, float y, float size, DWORD c, DWORD glow, const 
 #define C_PLAYER COL(244, 114, 182, 255)
 /* Drones (the unnamed cars of the tutorial and survival) are hazard yellow
    with a black rim on the map, so they read as active and separate from the
-   named AI's cyan in the standings. */
+   named AI's grey. */
 #define C_DRONE COL(250, 204, 21, 255)
 #define C_EDGE COL(17, 24, 39, 255) /* black rim under every car marker and box */
 
-/* The marker colour for a car: drones are the unnamed group cars, hazard
-   yellow; only a wreck fades a car out, through faded(). */
+/* The one colour for a car, everywhere it is drawn (map markers, world
+   projection, standings, lap bar): drones are the unnamed group cars,
+   hazard yellow; named AI are grey; other players pink. Only a wreck
+   fades a car out, through faded(). */
 static DWORD car_colour(const Car *c) {
     if (!c->name[0]) return C_DRONE;
     return c->ai ? C_AI : C_PLAYER;
-}
-
-/* The standings and progress bar keep the named AI cyan, as they were; the
-   map markers use the dimmer grey. */
-static DWORD car_list_colour(const Car *c) {
-    if (!c->name[0]) return C_DRONE;
-    return c->ai ? C_LABEL : C_PLAYER;
 }
 
 /* A car's map hexagon: a black rim makes every marker stand out. */
@@ -1514,6 +1529,57 @@ static void camera_view(View *v, float cam[4][4], float x, float y, float w, flo
 static int g_visible = 1, g_debug = 0;
 /* Speed in mph instead of km/h (F7; kept in overlay.ini as units = mph). */
 static int g_mph;
+/* Auto-drive (F11; kept in overlay.ini as autodrive = 1): the game's own AI
+   drives the local human slot. See "Auto-drive" before overlay() below. */
+static volatile LONG g_autodrive;
+/* Transient banner for auto-drive changes, drawn over the gauge in the
+   game's banner style. (The native banner is Hud::cMessageElement - see
+   game-internals.md - but driving it from here is future work.) */
+static DWORD g_ad_notice_until;
+static char g_ad_notice[48];
+static DWORD g_ad_anim_t0; /* tick the map ring last started sweeping in */
+static int g_ad_was_showing, g_ad_was_ai;
+static volatile LONG g_ad_your_player; /* your player record, published by build() */
+static volatile LONG g_ad_game_driving; /* the selector hook's last entry flags for
+                                           your slot had AI/Tracktivity set: the
+                                           manager (the game) put it there */
+static volatile LONG g_ad_online_remote; /* build(): a remote (bit 4) player car
+                                            is in this race */
+static void ad_notice(const char *text_) {
+    strncpy(g_ad_notice, text_, sizeof g_ad_notice - 1);
+    g_ad_notice[sizeof g_ad_notice - 1] = 0;
+    g_ad_notice_until = GetTickCount() + 2600;
+}
+
+/* Released builds (no OVERLAY_DEV: dinput8.dll and the .asi) never let
+   auto-drive engage in an online race. Online is the race object's type
+   at [0xD6EE78] being 6 or 7 (the networked setup paths at 0x517F6E and
+   0x4536FC branch on exactly those; checked live 2026-12-13: offline
+   Quick Race reads 3, the menu 9) or any remote player car being in the
+   race (a guest sees the others remote; the host's type still says 6/7).
+   Dev builds are exempt, so the gate can be tested against a lobby;
+   the game's own scripted drive (g_ad_game_driving) is not ours and is
+   shown either way. */
+#define AD_RACE_TYPE 0x00D6EE78u
+static int ad_online_blocked(void) {
+#ifdef OVERLAY_DEV
+    return 0;
+#else
+    DWORD type = word(AD_RACE_TYPE);
+    return type == 6 || type == 7 || g_ad_online_remote;
+#endif
+}
+/* Auto-drive the user asked for (F11) and may actually engage here. */
+static int ad_user_driving(void) { return g_autodrive && !ad_online_blocked(); }
+
+/* The player steering on the keyboard: auto-drive hands back at once (the
+   F11 toggle off, with a banner). Pad steering is not polled here: calling
+   XInputGetState through the export boot.c patches recursed through the
+   hooks and overflowed the stack on enabling (0xC00000FD, 2026-12-13). */
+static int ad_steering_input(void) {
+    return (GetAsyncKeyState(VK_LEFT) & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000) ||
+           (GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState('D') & 0x8000);
+}
 static float g_lead = 0.033f; /* seconds; see read_settings */
 
 #define TRAIL 1500
@@ -1600,9 +1666,10 @@ static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int ou
     float(*cr)[3] = road == &g_roads ? g_curve_right : g_tc_right;
     const int *cs = road == &g_roads ? g_curve_start : g_tc_start, *cc = road == &g_roads ? g_curve_count : g_tc_count;
     /* Sections of the game's track that were open in this race and closed
-       again (a shortcut) in grey first, the open road over them. */
+       again (a shortcut) in borderless grey first, the open road over them. */
     for (int step = 0; step < 4; step++) {
         int open = step >= 2, pass = outline ? 1 - (step & 1) : (step & 1);
+        if (outline && !open && pass == 1) continue; /* dead sections: grey surface only, no border (as the open road) */
         DWORD f = open ? fill : (fill & 0xFF000000u) | 0x00262A32u;
         DWORD e = open ? edge : COL(95, 104, 118, 110);
         int from = g_layers[g_world_layer].n;
@@ -1694,8 +1761,10 @@ static void sentinel_drone(const Car *c, const Car *you, const char *where, floa
 
 /* ---- Map: a zoomed-out chase view of the road around you --------------- */
 
-static const float g_zooms[] = {60.0f, 150.0f, 300.0f, 600.0f, 1200.0f}; /* metres of road in view */
-static int g_zoom = 2;
+/* Map zoom is automatic, by speed: near at a standstill (60 m of road
+   in view), far at speed (600 m at 200 mph), easing between so it never
+   jumps. Reseeded whenever no race is live (build()). */
+static float g_map_span;
 static float g_map_heading[2];
 static int g_map_heading_ok;
 
@@ -1738,7 +1807,11 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     float sx = ll > 1e-3f ? lx : you->rot[0][0], sz = ll > 1e-3f ? lz : you->rot[0][2];
     if (left[0] * sx + left[2] * sz < 0) left[0] = -left[0], left[2] = -left[2];
 
-    float span = g_zooms[g_zoom], back = span * 0.55f, height = span * 0.42f;
+    float frac = you->mph <= 0.0f ? 0.0f : you->mph >= 200.0f ? 1.0f : you->mph / 200.0f;
+    float span_target = 60.0f + 540.0f * frac; /* metres of road in view */
+    if (!g_map_span) g_map_span = span_target;
+    g_map_span += (span_target - g_map_span) * 0.05f;
+    float span = g_map_span, back = span * 0.55f, height = span * 0.42f;
     View v;
     float target[3];
     for (int k = 0; k < 3; k++) {
@@ -1756,7 +1829,15 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     v.far_z = span * 4.0f;
     g_world_layer = L_MAP;
 
-    draw_road(&v, COL(30, 50, 70, 120), COL(47, 211, 245, 150), 3 * ui, 1);
+    /* Who is driving sets the road's colour, always with no edge lines
+       (Forza's route look): your auto-drive pale cyan, lighter than its
+       ring; the game's own AI takeover grey; manual white-grey. */
+    if (ad_user_driving())
+        draw_road(&v, COL(168, 240, 255, 225), COL(168, 240, 255, 0), 3 * ui, 1);
+    else if (g_ad_game_driving)
+        draw_road(&v, COL(158, 168, 182, 225), COL(158, 168, 182, 0), 3 * ui, 1);
+    else
+        draw_road(&v, COL(226, 232, 240, 190), COL(226, 232, 240, 0), 3 * ui, 1);
 
     if (g_debug) {
         /* The AI's line through the drivable sections */
@@ -1945,6 +2026,13 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
     float ph = pad * 2 + 46 * ui + 30 * ui + m * line_h;
     panel(px, py, pw, ph, ui);
     const Progress *mine = you->slot < n ? &progress[you->slot] : NULL;
+    if (mine && mine->power_level >= 0) {
+        static int last_power_level = -1;
+        if (mine->power_level != last_power_level) {
+            say("power level %d (amount %.1f)", mine->power_level, (double)mine->power);
+            last_power_level = mine->power_level;
+        }
+    }
     char buf[96];
     float x = px + pad, y = py + pad;
     {
@@ -1978,7 +2066,7 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
             const Car *c = NULL;
             for (int j = 0; j < count; j++)
                 if (cars[j].slot == i) c = &cars[j];
-            DWORD colour = is_you ? C_ACCENT : c ? car_list_colour(c) : C_LABEL;
+            DWORD colour = is_you ? C_ACCENT : c ? car_colour(c) : C_AI;
             hexagon(L_FG, cx, cy, r + 1.2f * ui, faded(C_EDGE, i));
             hexagon(L_FG, cx, cy, r, faded(colour, i));
         }
@@ -1990,7 +2078,7 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
         const Car *c = NULL;
         for (int j = 0; j < count; j++)
             if (cars[j].slot == i) c = &cars[j];
-        DWORD colour = is_you ? C_WHITE : c ? car_list_colour(c) : C_LABEL;
+        DWORD colour = is_you ? C_WHITE : c ? car_colour(c) : C_AI;
         if (is_you) rect(L_FG, px + 4 * ui, y - 1 * ui, pw - 8 * ui, line_h, COL(47, 211, 245, 45));
         snprintf(buf, sizeof buf, "%d", k + 1);
         text(x, y, 26 * ui, is_you ? C_RED : C_WHITE, buf);
@@ -2266,10 +2354,21 @@ static void build_speedometer(float px, float py, float size, float ui, const Ca
     /* The same dark halo as the key prompts: on a bright road the grey label
        was lost. */
     glow_text(cx - text_width(18 * ui, unit) * 0.5f, cy + 14 * ui + ss, 18 * ui, C_LABEL, COL(0, 0, 0, 120), unit);
-    { /* under the gauge: F7 and the units it switches to */
+    { /* under the gauge, centred: F7 and the units it switches to.
+         (F11's prompt moved under the map; see draw_overlay.) */
         const char *to = g_mph ? "METRIC" : "IMPERIAL";
-        float kh = 32 * ui, w = kh * 1.3f + kh * 0.3f + text_width(kh * 0.62f, to);
+        float kh = 32 * ui;
+        float kw7 = text_width(kh * 0.5f, "F7") + kh * 0.9f;
+        float w = (kw7 > kh * 1.3f ? kw7 : kh * 1.3f) + kh * 0.3f +
+                  text_width(kh * 0.62f, to);
         key_prompt(cx - w * 0.5f, py + size - kh, kh, ui, "F7", to);
+    }
+    if (g_ad_notice[0] && (LONG)(GetTickCount() - g_ad_notice_until) < 0) {
+        DWORD left = g_ad_notice_until - GetTickCount();
+        int alpha = left > 600 ? 235 : (int)(235 * (unsigned)left / 600);
+        float ns = 44 * ui;
+        glow_text(cx - text_width(ns, g_ad_notice) * 0.5f, cy - 150 * ui, ns,
+                  COL(255, 255, 255, alpha), COL(0, 0, 0, alpha * 3 / 5), g_ad_notice);
     }
 
     if (g_debug) {
@@ -2310,6 +2409,13 @@ static int pause_menu_open(void) {
     name[sizeof name - 1] = 0;
     return !strncmp(name, "pause", 5);
 }
+
+/* Racing for input purposes: a race is actually being driven. The ESC
+   pause menu counts as a menu, not racing - offline the frame counter
+   stops there anyway, but online the race goes on behind the pause, and
+   the cursor and the steering hand-back must treat it as a menu (the
+   cursor is freed there, arrow keys navigate the menu). */
+static int ad_in_race_now(void) { return race_active_now() && !pause_menu_open(); }
 
 /* Finished: your laps reach the race's lap count (read from your car's slot;
    the local player's own can read 0xDEADBEEF). The results screen follows. */
@@ -2513,11 +2619,22 @@ static void build(float W, float H) {
         confident = near_d2 < 144.0f;
     }
     int live = race_running(you); /* logs its changes and requests the game font */
-    if (!live) you_slot = -1; /* next race re-picks at the grid */
+    if (!live) you_slot = -1, g_map_span = 0; /* next race re-picks at the grid */
     if (!confident) you = NULL; /* not sure it is us: show nothing as the player */
     else if (you && you->slot != you_slot) {
         you_slot = you->slot;
         say("local car: slot %d (%s)", you->slot, you->name);
+    }
+    /* For the selector hook: which player record is ours (it latches
+       "the game is driving" from that slot's entry flags each tick),
+       and whether this race has a remote player car in it. */
+    g_ad_your_player = you ? (LONG)you->player : 0;
+    if (!you) InterlockedExchange(&g_ad_game_driving, 0);
+    {
+        int remote = 0;
+        for (int i = 0; i < count; i++)
+            if (cars[i].player && !cars[i].local) remote = 1;
+        InterlockedExchange(&g_ad_online_remote, remote);
     }
     { /* Sentinel: arm on lap 1, report any drone marker before its end. */
         Progress progress[16];
@@ -2552,7 +2669,7 @@ static void build(float W, float H) {
         if (g_car_alpha[slot] <= 0) g_car_alpha[slot] = target; /* first seen */
         g_car_alpha[slot] += (target - g_car_alpha[slot]) * 0.12f;
     }
-    float margin = 24 * ui, mw = 440 * ui, mh = 300 * ui, gauge = 400 * ui;
+    float margin = 24 * ui, mw = 440 * ui, mh = 360 * ui, gauge = 400 * ui;
     /* When the game hides its HUD, from the race's own state: the intro
        (until a car's race timer runs), the pause menu, your wreck (through
        its replay to the respawn), the camera cutting away (an instant
@@ -2584,18 +2701,88 @@ static void build(float W, float H) {
        screen; the game's own UI covers the intro, the pause, wrecks and
        replays. */
     int showing = started && !finished;
-    if (showing) build_map(margin, H - mh - margin, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
+    /* Who is driving you right now: your auto-drive (cyan), the game's
+       own takeover (grey), or you. */
+    int user_ad = ad_user_driving();
+    int any_ad = user_ad || g_ad_game_driving;
+    /* Forza's disc: a flat cut across the bottom at cut_y (a prompt height
+       and a gap above the screen margin), the F11 prompt fitted under
+       the flat. The rect reaches cut_depth below the chord, so the disc
+       (mh tall, inscribed in the rect) is bigger than the part above the
+       cut that survives. */
+    float cut_y = H - margin - 42 * ui;
+    float map_top = cut_y + 36 * ui - mh;
+    g_map_cut_y = cut_y;
+    if ((showing && !g_ad_was_showing && any_ad) || (any_ad && showing && !g_ad_was_ai))
+        g_ad_anim_t0 = GetTickCount(); /* the ring sweeps in from top-centre */
+    g_ad_was_showing = showing;
+    g_ad_was_ai = any_ad && showing;
+    if (showing) build_map(margin, map_top, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
     float under = build_standings(margin, margin, ui, cars, count, you);
     if (under > margin) {
         float kh = 36 * ui, x = key_prompt(margin, under + 10 * ui, kh, ui, "F8", "HIDE");
         key_prompt(x + 24 * ui, under + 10 * ui, kh, ui, "F10", g_debug ? "DEBUG OFF" : "DEBUG");
     }
     if (showing) {
-        char zoom[32];
-        if (g_mph) snprintf(zoom, sizeof zoom, "ZOOM %.0f YD", g_zooms[g_zoom] * 1.09361f);
-        else snprintf(zoom, sizeof zoom, "ZOOM %.0f M", g_zooms[g_zoom]);
-        float kh = 32 * ui, w = kh * 1.3f + kh * 0.3f + text_width(kh * 0.62f, zoom);
-        key_prompt(margin + (mw - w) * 0.5f, H - margin - kh, kh, ui, "F9", zoom); /* under the map */
+        float kh = 32 * ui;
+        /* Centred under the disc's flat bottom, with a gap: the F11
+           prompt. Its label is the button's name and never changes
+           ("AUTODRIVE"); who is driving is a separate status line along
+           the bottom inside the disc, under the centred car marker and
+           above the prompt - cyan "AUTO-DRIVE ON" for yours, grey
+           "AI DRIVING" for the game's own takeover (Forza-style ring
+           round the disc sweeping in from top-centre likewise). The
+           map zoom follows speed (see build_map), so there is no zoom
+           key any more. */
+        {
+            const char *label = "AUTODRIVE";
+            float kw = text_width(kh * 0.5f, "F11") + kh * 0.9f;
+            float total = (kw > kh * 1.3f ? kw : kh * 1.3f) + kh * 0.3f +
+                          text_width(kh * 0.62f, label);
+            key_prompt(margin + mw * 0.5f - total * 0.5f, H - margin - kh, kh, ui, "F11", label);
+        }
+        if (any_ad) {
+            const char *status = user_ad ? "AUTO-DRIVE ON" : "AI DRIVING";
+            DWORD status_col = user_ad ? COL(64, 220, 255, 255) : COL(205, 214, 226, 255);
+            float ss = kh * 0.62f;
+            float sw = text_width(ss, status);
+            glow_text(margin + mw * 0.5f - sw * 0.5f, cut_y - ss - 10 * ui, ss,
+                      status_col, COL(0, 0, 0, 200), status);
+        }
+        if (any_ad) {
+            /* The ring round the disc, clipped at its flat bottom like
+               the disc itself: the arc simply ends at the chord, with
+               no border along the flat. It sweeps in from top-centre in
+               both directions at once (clockwise and anticlockwise arms
+               meeting at the bottom, below the flat), then stays whole. */
+            float cxm = margin + mw * 0.5f;
+            float cym = map_top + mh * 0.5f;
+            float rad = mh * 0.5f + 2 * ui, bw = 1.5f * ui;
+            float prog = (float)(GetTickCount() - g_ad_anim_t0) / 800.0f;
+            DWORD ring_col = user_ad ? COL(64, 220, 255, 235) : COL(148, 158, 172, 235);
+            int steps, i, side;
+            if (prog > 1.0f) prog = 1.0f;
+            if (prog < 0.0f) prog = 0.0f;
+            steps = (int)(36 * prog); /* per arm; 36 steps x 2 arms = the full circle */
+            for (side = 0; side < 2; side++) {
+                float dir = side == 0 ? 1.0f : -1.0f;
+                for (i = 0; i < steps; i++) {
+                    float a0 = -1.5707963f + dir * 6.2831853f * (float)i / 72;
+                    float a1 = -1.5707963f + dir * 6.2831853f * (float)(i + 1) / 72;
+                    float pts[8];
+                    if (cym + sinf((a0 + a1) * 0.5f) * rad > cut_y) continue; /* below the flat */
+                    pts[0] = cxm + cosf(a0) * (rad - bw);
+                    pts[1] = cym + sinf(a0) * (rad - bw);
+                    pts[2] = cxm + cosf(a0) * (rad + bw);
+                    pts[3] = cym + sinf(a0) * (rad + bw);
+                    pts[4] = cxm + cosf(a1) * (rad + bw);
+                    pts[5] = cym + sinf(a1) * (rad + bw);
+                    pts[6] = cxm + cosf(a1) * (rad - bw);
+                    pts[7] = cym + sinf(a1) * (rad - bw);
+                    quad(L_FG, pts, ring_col);
+                }
+            }
+        }
     }
     if (showing) build_speedometer(W - gauge - margin, H - gauge - margin, gauge, ui, you);
     if (g_debug && has_camera) {
@@ -2739,7 +2926,7 @@ static int draw_map_offscreen(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer
     IDirect3DSurface9_Release(surface);
 
     /* Onto the screen as a grid, each corner scaled by the fade */
-    enum { GX = 24, GY = 16 };
+    enum { GX = 24, GY = 28 };
     l->n = 0;
     for (int y = 0; y < GY; y++)
         for (int x = 0; x < GX; x++) {
@@ -2747,7 +2934,24 @@ static int draw_map_offscreen(IDirect3DDevice9 *d, IDirect3DSurface9 *backbuffer
             DWORD c[2][2];
             for (int a = 0; a < 2; a++)
                 for (int b = 0; b < 2; b++) {
-                    DWORD f = (DWORD)(255 * g_hud_alpha * fade_at(u[a], FADE_X) * fade_at(v[b], FADE_Y));
+                    /* Circular clip (the map is a disc, like Forza's):
+                       fade by pixel distance from the rect centre
+                       against a radius of half the height, and cut flat
+                       at g_map_cut_y (the disc's bottom chord, above the
+                       F11 prompt). */
+                    float dx = (u[a] - 0.5f) * w, dy = (v[b] - 0.5f) * h;
+                    float rr = sqrtf(dx * dx + dy * dy), rad = 0.5f * h;
+                    float cf = (rad - rr) / (0.05f * h) + 0.5f;
+                    float cutf = (g_map_cut_y - ((float)g_map_rect.top + v[b] * h)) /
+                                     (0.03f * h) +
+                                 0.5f;
+                    if (cf > 1.0f) cf = 1.0f;
+                    if (cf < 0.0f) cf = 0.0f;
+                    if (cutf > 1.0f) cutf = 1.0f;
+                    if (cutf < 0.0f) cutf = 0.0f;
+                    cf *= cutf;
+                    DWORD f = (DWORD)(255 * g_hud_alpha * fade_at(u[a], FADE_X) *
+                                      fade_at(v[b], FADE_Y) * cf);
                     c[a][b] = (f << 24) | (f << 16) | (f << 8) | f;
                 }
             float x0 = g_map_rect.left + u[0] * w, x1 = g_map_rect.left + u[1] * w;
@@ -2814,7 +3018,7 @@ static int key_pressed(int vk) {
     return pressed;
 }
 
-static int game_has_focus(void) {
+int game_has_focus(void) {
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     return pid == GetCurrentProcessId();
@@ -2841,6 +3045,10 @@ static void read_settings(void) {
     float scale = (float)atof(value);
     if (scale > 0 && scale != g_width_scale) say("width_scale %.3f", scale);
     if (scale > 0) g_width_scale = scale;
+    GetPrivateProfileStringA("overlay", "autodrive", "0", value, sizeof value, path);
+    if ((atoi(value) != 0) != (int)g_autodrive)
+        say("auto-drive %s (overlay.ini)", atoi(value) ? "restored on" : "off");
+    g_autodrive = atoi(value) != 0;
 }
 
 /* Copy a render target to a system-memory surface and save it as a 32-bit
@@ -2986,334 +3194,623 @@ static void draw_overlay(IDirect3DDevice9 *d, int at_present) {
     IDirect3DSurface9_Release(target);
 }
 
-/* ---- Login screen: clipboard paste and prompt-bar keys ------------------- */
+/* The login paste section lives in paste.c (kept separate: it only needs the
+   helpers in overlay_internal.h). */
+/* The tunnel-port redirect section lives in bindhook.c (kept separate: it only needs the
+   helpers in overlay_internal.h). */
+/* The boot intro skip section lives in boot.c (kept separate: it only needs the
+   helpers in overlay_internal.h). */
 
-#define FE_MANAGER 0x00D64E0Cu /* frontend movie manager singleton */
+/* ---- Auto-drive (F11) ------------------------------------------------------
+   The game's own AI takeover, on demand: during scripted sequences (race
+   intro, respawn, finish) the game puts the local human slot into mode 0x44
+   (flags byte P+0x6C bits 2+6) and the input selector then picks the AI
+   stream for it (docs/game-internals.md, "Who drives a car"). This hooks
+   that selector (0xABA620, ret 4): while enabled, a locally controlled
+   human slot (0x42, or already 0x44) is put into 0x44 with the game's own
+   setter, its AI stream is fed from the frame exactly as cPlayerInput::
+   Update feeds it, and the AI stream is returned. The per-frame manager
+   (0xAB8640) undoes the mode between calls; reapplying it here, after the
+   manager and before dispatch, is what makes it stick - a poke from
+   Present would be overwritten by the next tick before it is read.
+   The hook is installed and watching even with auto-drive off: entry
+   flags with AI/Tracktivity set for your slot are the game's own
+   takeover, latched above as g_ad_game_driving (grey on the HUD, and
+   F11/steering locked until the game hands back). */
+#define AD_SELECTOR 0x00ABA620u
+#define AD_SET_AIMODE 0x78F6F0u /* (P) -> flags = 0x44 */
+#define AD_HUMAN_POLL 0x00ABAE10u /* human stream vtable[2]: polls the devices into a sample */
+/* The game's functions are __thiscall (this in ecx, callee-cleaned stack
+   args), which this compiler's C mode will not spell; __fastcall is the
+   same on the first argument (ecx) and leaves the rest on the stack, the
+   extra edx just ignored. So these are declared __fastcall with a dummy
+   second register argument they never use. */
+typedef void *(__fastcall *AdSelectorFn)(void *holder, void *unused, void *frame);
+typedef void (__fastcall *AdSetModeFn)(void *player, void *unused);
+/* The human stream's poll, __thiscall (stream, dt, out) ret 8; the dt
+   float bits travel in the first stack slot (the poll ignores it) */
+typedef void (__fastcall *AdHumanPollFn)(void *stream, void *unused, int dt_bits, void *out);
+static AdSelectorFn g_ad_orig;
+static BYTE g_ad_saved[6];
+static volatile LONG g_ad_inflight, g_ad_count;
+static int g_ad_state; /* 0 untried, 1 hooked, -1 unavailable */
+static int g_ad_human_ok; /* the human poll's prologue matched (validated on hook) */
+static BYTE g_ad_human_sample[0xC0]; /* scratch for one human poll (the hook runs on the tick thread) */
+static LONG g_ad_last_btn_mask;
 
-/* The credentials screen is up: the manager's +0x0C is its movie
-   stack (promptbar always at index 1), +0x54 the top index
-   (signed -1 before the first push). The credentials movie
-   (onlineprofilecreation, or createsave/signin in other flows)
-   is on top then; at the main menu the promptbar is on top, in
-   a race the Letterbox movie. (mgr+0x14 alone is a stale stack
-   slot, not the top.) Sampled live in both states, 2026-12-12. */
-static int login_screen_up(void) {
-    static const char *const names[] = {"onlineprofile", "createsave", "profilecreation", "signin"};
-    DWORD mgr = word(FE_MANAGER);
-    DWORD top;
-    char name[24];
-    int depth, named = 0;
-    if (!mgr) return 0;
-    depth = (int)word(mgr + 0x54);
-    if (depth < 0 || depth > 8) return 0;
-    top = word(mgr + 0x0C + 4 * depth);
-    if (!top) return 0;
-    if (!peek(top + 0x14, name, sizeof name - 1)) return 0;
-    name[sizeof name - 1] = 0;
-    for (int i = 0; i < (int)(sizeof names / sizeof names[0]) && !named; i++)
-        named = !strncmp(name, names[i], strlen(names[i]));
-    return named;
-}
-
-/* Whether the race frame counter is moving (menus: stopped), without
-   race_running's finished-laps check: gates clipboard pasting to
-   menus, where the keys cannot steer a car. */
-static int race_active_now(void) {
-    static DWORD last;
-    static ULONGLONG moved;
-    if (word(RUN_STATE) != RUN_STATE_VTABLE) return 0;
-    DWORD race = word(RUN_STATE + 0x10), frame = race ? word(race + 0x1A738) : 0;
-    ULONGLONG now = GetTickCount64();
-    if (frame != last) moved = now, last = frame;
-    int running = frame && now - moved < 400;
-    return running;
-}
-
-static void type_scan(WORD scan, int up) {
-    INPUT in = {0};
-    in.type = INPUT_KEYBOARD;
-    in.ki.dwFlags = KEYEVENTF_SCANCODE | (up ? KEYEVENTF_KEYUP : 0);
-    /* Extended keys (right Alt/Ctrl, arrows, ...) come back from
-       MapVirtualKeyEx with the 0xE000 marker; SendInput wants the
-       plain scan code plus KEYEVENTF_EXTENDEDKEY for those. */
-    if (scan & 0xE000) {
-        in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-        in.ki.wScan = (WORD)(scan & 0xFF);
-    } else {
-        in.ki.wScan = scan;
-    }
-    SendInput(1, &in, sizeof in);
-}
-
-
-/* Paste the clipboard into the focused text field as synthesized
-   keys: the login movie takes no WM_PASTE, and typing a password
-   there is slow. Printable ASCII only, at most 32 chars (the fields
-   take 16); keys go through VkKeyScanEx for the active layout, so
-   each character lands as typed whatever the layout. The keys are
-   sent one per few frames by paste_drive(), never with a Sleep in
-   this hook: the game polls its keyboard device on this thread
-   between frames, so a key held only while the hook sleeps is down
-   and up again before the next poll and never registers. */
-typedef struct {
-    WORD scan;
-    int shift;
-    int altgr; /* right Alt held with the key (e.g. $ on the hu layout) */
-} PasteKey;
-/* The whole paste goes out as a burst of key events inside a
-   single Present (verified 2026-12-12: the game's keyboard path
-   buffers events, so the string lands instantly and exactly —
-   repeats included — where per-frame state pacing merged them). */
-#define PASTE_SETTLE_FRAMES 1
-
-static PasteKey g_paste_keys[32];
-static int g_paste_count, g_paste_index, g_paste_phase; /* 0: modifiers down, 1: key down, 2: key up, 3: gap */
-static int g_paste_shift_down, g_paste_char_down, g_paste_altgr_down, g_paste_delay;
-static long g_paste_frame, g_paste_until_frame, g_paste_delay_since_frame;
-static WORD g_paste_shift_scan, g_paste_altgr_scan;
-
-static void paste_clipboard(void) {
-    char text[64];
-    int n = 0;
-    if (!OpenClipboard(NULL)) return;
-    HANDLE h = GetClipboardData(CF_TEXT);
-    if (h) {
-        const char *p = GlobalLock(h);
-        if (p) {
-            while (p[n] && n < (int)sizeof text - 1) { text[n] = p[n]; n++; }
-            GlobalUnlock(h);
-        }
-    }
-    if (!n) {
-        h = GetClipboardData(CF_UNICODETEXT);
-        if (h) {
-            const wchar_t *p = GlobalLock(h);
-            if (p) n = WideCharToMultiByte(CP_ACP, 0, p, -1, text, sizeof text - 1, NULL, NULL);
-            if (p) GlobalUnlock(h);
-            if (n < 0) n = 0;
-        }
-    }
-    CloseClipboard();
-    HKL layout = GetKeyboardLayout(0);
-    g_paste_shift_scan = (WORD)MapVirtualKeyExA(VK_SHIFT, MAPVK_VK_TO_VSC_EX, layout);
-    /* AltGr is the physical right-Alt key (extended scan, E0 38), not
-       a left Ctrl+Alt chord: the game reads DirectInput codes and
-       swallows left Ctrl/Alt chords in text fields, which used to
-       drop every AltGr character ($ and * on the hu layout). */
-    g_paste_altgr_scan = (WORD)MapVirtualKeyExA(VK_RMENU, MAPVK_VK_TO_VSC_EX, layout);
-    g_paste_count = 0;
-    {
-        char skipped[40];
-        int sk = 0;
-        for (int i = 0; i < n && g_paste_count < 32; i++) {
-            unsigned char c = (unsigned char)text[i];
-            SHORT scan;
-            int mods;
-            WORD vk, sc;
-            int altgr = 0;
-            if (c < 0x20 || c > 0x7E) continue;
-            scan = VkKeyScanExA(c, layout);
-            if (scan < 0) {
-                /* Wine's VkKeyScanEx fails for ( ) on the US layout;
-                   fall back to their US positions. */
-                if (c == '(') { vk = '9'; mods = 1; }
-                else if (c == ')') { vk = '0'; mods = 1; }
-                else { if (sk < (int)sizeof skipped - 1) skipped[sk++] = (char)c; continue; }
-            } else {
-                mods = HIBYTE(scan);
-                /* AltGr characters report Ctrl+Alt (6, plus Shift = 7):
-                   type those with right Alt held (see above). A lone
-                   Ctrl or Alt modifier is a control combination, not a
-                   character. */
-                if ((mods & 6) == 6) altgr = 1;
-                else if (mods & 6) { if (sk < (int)sizeof skipped - 1) skipped[sk++] = (char)c; continue; }
-                vk = LOBYTE(scan);
+static void *__fastcall ad_hook_selector(void *holder, void *unused, void *frame) {
+    (void)unused;
+    InterlockedIncrement(&g_ad_inflight);
+    void *ret = NULL;
+    if (holder) {
+        DWORD player = word((DWORD)(UINT_PTR)holder + 0x18);
+        BYTE flags = 0;
+        /* Entry flags are the manager's decision for this tick, before
+           we touch anything: AI (bits 2-3) or Tracktivity (bit 5) on a
+           locally controlled slot here is the game's own takeover (in
+           normal driving the manager rewrites 0x42 each tick, which our
+           own application last pass does not survive). Latch it for
+           your slot: the HUD shows it grey, and F11/steering are locked
+           while it lasts. */
+        if (player && peek(player + 0x6C, &flags, 1) && (LONG)player == g_ad_your_player)
+            InterlockedExchange(&g_ad_game_driving,
+                                !(flags & 0x10) && ((flags & 0x0C) || (flags & 0x20)) ? 1 : 0);
+        if (player && ad_user_driving() && !(flags & 0x10) && (flags & 0x06) &&
+            !(flags & 0x08) && !(flags & 0x20)) {
+            /* Locally controlled human: 0x42, or 0x44 from our last pass. */
+            ((AdSetModeFn)(void *)(UINT_PTR)AD_SET_AIMODE)((void *)(UINT_PTR)player, NULL);
+            DWORD ai = word((DWORD)(UINT_PTR)holder + 0x0C); /* the AI stream */
+            DWORD src = frame ? word((DWORD)(UINT_PTR)frame + 4) : 0;
+            if (ai && src) {
+                __try {
+                    *(DWORD *)(ai + 8) = src + 0x10;
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
             }
-            sc = (WORD)MapVirtualKeyExA(vk, MAPVK_VK_TO_VSC_EX, layout);
-            if (!sc) { if (sk < (int)sizeof skipped - 1) skipped[sk++] = (char)c; continue; }
-            g_paste_keys[g_paste_count].scan = sc;
-            g_paste_keys[g_paste_count].shift = mods & 1;
-            g_paste_keys[g_paste_count].altgr = altgr;
-            g_paste_count++;
-        }
-        skipped[sk] = 0;
-        if (g_paste_count) {
-            g_paste_index = 0;
-            g_paste_phase = 0;
-            /* Settle before the first keystroke: the game's input
-               device reacquires after a focus change and drops keys
-               sent in that window (first chars of a paste lost). */
-            g_paste_delay = 1;
-            g_paste_delay_since_frame = g_paste_frame;
-            g_paste_until_frame = g_paste_frame + PASTE_SETTLE_FRAMES;
-            say("pasted %d chars from the clipboard (layout %08lx%s%s)", g_paste_count,
-                (unsigned long)(UINT_PTR)layout, sk ? ", skipped: " : "", skipped);
-        } else if (sk) {
-            say("paste: nothing typeable (layout %08lx, skipped: %s)",
-                (unsigned long)(UINT_PTR)layout, skipped);
+            /* The AI sample has no human buttons in it: the powerplay
+               fire keys (and any other button) would never reach the
+               game while the AI drives. Poll the human stream into a
+               scratch sample (its own, device-native poll, so keyboard
+               and pad alike) and OR its button fields into the AI
+               sample, keeping the AI's axes untouched. The fields are
+               the dwords the human poll writes as 0/1 buttons
+               (+0x1C..+0x48, +0xA8..+0xB4) plus the byte at +0xBC
+               (the global-derived +0xB8 is left alone). */
+            if (g_ad_human_ok && ai && src) {
+                DWORD human = word((DWORD)(UINT_PTR)holder + 0x08);
+                DWORD sample = src + 0x10;
+                if (human) {
+                    static const BYTE btn_offs[] = {0x1C, 0x20, 0x30, 0x38, 0x3C, 0x40,
+                                                    0x44, 0x48, 0xA8, 0xAC, 0xB0, 0xB4};
+                    DWORD mask = 0;
+                    int i;
+                    memset(g_ad_human_sample, 0, sizeof g_ad_human_sample);
+                    *(DWORD *)(UINT_PTR)(human + 4) = word((DWORD)(UINT_PTR)holder + 0x20);
+                    __try {
+                        ((AdHumanPollFn)(void *)(UINT_PTR)AD_HUMAN_POLL)(
+                            (void *)(UINT_PTR)human, NULL, 0, g_ad_human_sample);
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        g_ad_human_ok = 0;
+                        say("auto-drive: human poll faulted; button merge disabled");
+                    }
+                    if (g_ad_human_ok) {
+                        for (i = 0; i < (int)(sizeof btn_offs / sizeof btn_offs[0]); i++) {
+                            DWORD v = *(DWORD *)(g_ad_human_sample + btn_offs[i]);
+                            if (v) {
+                                mask |= 1u << i;
+                                *(DWORD *)(UINT_PTR)(sample + btn_offs[i]) |= v;
+                            }
+                        }
+                        if (g_ad_human_sample[0xBC]) {
+                            mask |= 1u << 12;
+                            *(BYTE *)(UINT_PTR)(sample + 0xBC) |= g_ad_human_sample[0xBC];
+                        }
+                        if ((LONG)mask != g_ad_last_btn_mask) {
+                            g_ad_last_btn_mask = (LONG)mask;
+                            if (mask)
+                                say("auto-drive: human button fields merged, mask 0x%03lx "
+                                    "(bits: +1C +20 +30 +38 +3C +40 +44 +48 +A8 +AC +B0 +B4 +BC)",
+                                    (unsigned long)mask);
+                        }
+                        /* Diagnostic: a fire button bound to an axis field
+                           instead of a button would show up here. */
+                        {
+                            static DWORD last_axis_log;
+                            float a0 = *(float *)(g_ad_human_sample + 0x00), a4 = *(float *)(g_ad_human_sample + 0x04),
+                                  a8 = *(float *)(g_ad_human_sample + 0x08), a14 = *(float *)(g_ad_human_sample + 0x14),
+                                  a18 = *(float *)(g_ad_human_sample + 0x18);
+                            if ((a0 > 0.001f || a0 < -0.001f || a4 > 0.001f || a4 < -0.001f ||
+                                 a8 > 0.001f || a8 < -0.001f || a14 > 0.001f || a14 < -0.001f ||
+                                 a18 > 0.001f || a18 < -0.001f) &&
+                                GetTickCount() - last_axis_log > 1000) {
+                                last_axis_log = GetTickCount();
+                                say("auto-drive: human axis fields +0 %+.2f +4 %+.2f +8 %+.2f +14 %+.2f +18 %+.2f",
+                                    a0, a4, a8, a14, a18);
+                            }
+                        }
+                    }
+                }
+            }
+            ret = ai ? (void *)(UINT_PTR)ai : NULL;
+            if (ret) {
+                LONG n = InterlockedIncrement(&g_ad_count);
+                if (n <= 3 || n % 1800 == 0) {
+                    float s[9] = {0};
+                    if (src) peek(src + 0x10, s, sizeof s);
+                    say("auto-drive: player %p flags 0x%02x, frame+4 %p, sample "
+                        "%+.2f %+.2f %+.2f %+.2f %+.2f",
+                        (void *)(UINT_PTR)player, flags, (void *)(UINT_PTR)src, s[1], s[2],
+                        s[3], s[5], s[6]);
+                }
+            }
         }
     }
+    if (!ret) ret = g_ad_orig(holder, NULL, frame);
+    InterlockedDecrement(&g_ad_inflight);
+    return ret;
 }
 
-/* Advance the paste; called every frame. Waits for focus and for
-   the Ctrl+V chord release (below), then sends the whole queued
-   string as one burst of key events in a single frame. */
-static void paste_drive(void) {
-    PasteKey *k;
-    g_paste_frame++;
-    if (!g_paste_count) return;
-    if (!game_has_focus()) {
-        k = &g_paste_keys[g_paste_index];
-        if (g_paste_char_down) type_scan(k->scan, 1);
-        if (g_paste_shift_down) type_scan(g_paste_shift_scan, 1);
-        if (g_paste_altgr_down) type_scan(g_paste_altgr_scan, 1);
-        g_paste_count = 0;
-        g_paste_phase = 0;
-        g_paste_char_down = g_paste_shift_down = g_paste_altgr_down = g_paste_delay = 0;
-        say("paste aborted (focus lost)");
+static void maybe_hook_autodrive(void) {
+    /* push esi; mov esi,ecx; mov ecx,[esi+0x18] - the selector's prologue */
+    static const BYTE want[6] = {0x56, 0x8B, 0xF1, 0x8B, 0x4E, 0x18};
+    BYTE got[6] = {0};
+    BYTE *fn = (BYTE *)(UINT_PTR)AD_SELECTOR;
+    if (g_ad_state) return;
+    if (!peek(AD_SELECTOR, got, 6) || memcmp(got, want, 6)) {
+        g_ad_state = -1;
+        say("auto-drive: selector at %p starts %02x %02x %02x %02x %02x %02x: unavailable", fn,
+            got[0], got[1], got[2], got[3], got[4], got[5]);
         return;
     }
-    if (g_paste_delay) {
-        /* The first keystroke must wait until the user's own
-           Ctrl+V chord is fully released: sent while Ctrl is
-           still held, it lands as a Ctrl+key control chord and
-           the field swallows it (only the first char was lost at
-           36 ms timings; the rest typed fine). Physical typing
-           has no chord held, which is why it lands at any speed.
-           Wait for release (+ one settle frame), capped at
-           60 frames. */
-        int chord_held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) ||
-                         (GetAsyncKeyState(VK_MENU) & 0x8000) ||
-                         (GetAsyncKeyState('V') & 0x8000);
-        if (chord_held && g_paste_frame - g_paste_delay_since_frame < 60) {
-            g_paste_until_frame = g_paste_frame + PASTE_SETTLE_FRAMES;
+    {
+        static const BYTE hwant[4] = {0x51, 0x56, 0x8B, 0xF1}; /* push ecx; push esi; mov esi,ecx */
+        BYTE hgot[4] = {0};
+        if (peek(AD_HUMAN_POLL, hgot, sizeof hgot) && !memcmp(hgot, hwant, sizeof hwant))
+            g_ad_human_ok = 1;
+        else
+            say("auto-drive: human poll at %p does not match: button merge unavailable",
+                (void *)(UINT_PTR)AD_HUMAN_POLL);
+    }
+    BYTE *tramp = VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) {
+        g_ad_state = -1;
+        say("auto-drive: trampoline allocation failed");
+        return;
+    }
+    memcpy(tramp, want, 6);
+    tramp[6] = 0xE9;
+    *(LONG *)(tramp + 7) = (LONG)(fn + 6 - (tramp + 11));
+    g_ad_orig = (AdSelectorFn)tramp;
+    DWORD old;
+    if (!VirtualProtect(fn, 6, PAGE_EXECUTE_READWRITE, &old)) {
+        g_ad_state = -1;
+        say("auto-drive: cannot patch the selector");
+        return;
+    }
+    memcpy(g_ad_saved, fn, 6);
+    fn[0] = 0xE9;
+    *(LONG *)(fn + 1) = (LONG)((BYTE *)ad_hook_selector - (fn + 5));
+    fn[5] = 0x90;
+    VirtualProtect(fn, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, 6);
+    g_ad_state = 1;
+    say("auto-drive: hooked the input selector at %p (F11 toggles)", fn);
+}
+
+#ifdef OVERLAY_DEV
+/* Route-switch prompt signal (development builds only): the HUD message
+   switch's route-changer case (its jump table is at 0x56408C, index 0xB;
+   the case block at 0x562FCE builds TEXT_TRIGGER_ROUTE_SWITCHER) calls the
+   show-message function at 0x5619E0 and returns to 0x56302F. Hooking that
+   entry and matching the return address marks the exact moment the game
+   puts the switch-route prompt up - the UI signal the F9 auto route
+   switch below waits for before tapping L2 (RShift). Route switch is an
+   L2 powerplay; RCtrl (L1) would fire the wrong thing. */
+#define ROUTE_SHOW_MSG 0x005619E0u
+#define ROUTE_SHOW_RET 0x0056302Fu
+typedef void (__fastcall *RouteShowFn)(void *hud, void *unused, const char *text, int id,
+                                      int a3, int a4, float dur);
+static RouteShowFn g_route_orig;
+static volatile LONG g_route_prompt_tick; /* tick of the last route-switch prompt shown */
+static volatile LONG g_route_inflight;
+static BYTE g_route_saved[5];
+static int g_route_state;                 /* 0 untried, 1 hooked, -1 unavailable */
+
+static void __fastcall route_hook_show(void *hud, void *unused, const char *text, int id,
+                                       int a3, int a4, float dur) {
+    (void)unused;
+    InterlockedIncrement(&g_route_inflight);
+    if ((DWORD)_ReturnAddress() == ROUTE_SHOW_RET)
+        InterlockedExchange(&g_route_prompt_tick, (LONG)GetTickCount());
+    g_route_orig(hud, NULL, text, id, a3, a4, dur);
+    InterlockedDecrement(&g_route_inflight);
+}
+
+static void maybe_hook_route_prompt(void) {
+    /* mov eax,[esp+4]; push esi - the show-message prologue we steal */
+    static const BYTE want[5] = {0x8B, 0x44, 0x24, 0x04, 0x56};
+    BYTE got[5] = {0};
+    BYTE *fn = (BYTE *)(UINT_PTR)ROUTE_SHOW_MSG;
+    if (g_route_state) return;
+    if (!peek(ROUTE_SHOW_MSG, got, 5) || memcmp(got, want, 5)) {
+        g_route_state = -1;
+        say("dev: show-message at %p starts %02x %02x %02x %02x %02x: route prompt hook unavailable",
+            fn, got[0], got[1], got[2], got[3], got[4]);
+        return;
+    }
+    BYTE *tramp = VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) {
+        g_route_state = -1;
+        say("dev: route prompt trampoline allocation failed");
+        return;
+    }
+    memcpy(tramp, want, 5);
+    tramp[5] = 0xE9;
+    *(LONG *)(tramp + 6) = (LONG)(fn + 5 - (tramp + 10));
+    g_route_orig = (RouteShowFn)tramp;
+    DWORD old;
+    if (!VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        g_route_state = -1;
+        say("dev: cannot patch the show-message function");
+        return;
+    }
+    memcpy(g_route_saved, fn, 5);
+    fn[0] = 0xE9;
+    *(LONG *)(fn + 1) = (LONG)((BYTE *)route_hook_show - (fn + 5));
+    VirtualProtect(fn, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, 5);
+    g_route_state = 1;
+    say("dev: hooked the HUD show-message at %p (route prompt signal for F9)", fn);
+}
+#endif
+
+/* ---- Cursor outside races --------------------------------------------------
+   The game's mouse handling acquires in menus too (acquire at 0x40D480:
+   ShowCursor(0) twice, SetCapture, SetCursorPos(window centre); read at
+   0x40D540 recentres every call and reports the delta). Checked live
+   2026-12-13 in car select: the cursor sat hidden at the centre, a
+   SetCursorPos to the second monitor was undone within a frame, and a
+   click there hit the game - there is no way to click away, and capture
+   keeps the mouse the game's. Hooking its user32 IAT slots while no race
+   is being driven (ad_in_race_now: the ESC pause menu counts as a menu,
+   online too, where the race runs on behind it) swallows the capture,
+   the hide and the recentre (GetCursorPos then answers centre + the
+   real movement since the last recentre, so menu mouse motion is still
+   delivered exactly once) and the cursor is a normal cursor again; in a
+   race being driven everything passes through untouched.
+   `free_cursor = 0` in overlay.ini turns this off. There is no
+   SetForegroundWindow in the game; the other half of "stealing focus"
+   was cover_monitor re-topping the window on every device reset, which
+   it no longer does - the window only retakes the front when a race
+   starts (focus_game_window below). */
+typedef BOOL(WINAPI *AdSetCursorPosFn)(int, int);
+typedef BOOL(WINAPI *AdGetCursorPosFn)(POINT *);
+typedef int(WINAPI *AdShowCursorFn)(BOOL);
+typedef HWND(WINAPI *AdSetCaptureFn)(HWND);
+static AdSetCursorPosFn g_scpos_orig;
+static AdGetCursorPosFn g_gcpos_orig;
+static AdShowCursorFn g_showcursor_orig;
+static AdSetCaptureFn g_setcapture_orig;
+static void *g_cursor_slots[4], *g_cursor_saved[4];
+static volatile LONG g_cursor_inflight;
+static int g_cursor_virt, g_cursor_count; /* virtualised recentre state; the
+                                             game's real ShowCursor counter */
+static POINT g_cursor_base, g_cursor_real0;
+
+static BOOL WINAPI ad_set_cursor_pos(int x, int y) {
+    BOOL ret;
+    InterlockedIncrement(&g_cursor_inflight);
+    if (ad_in_race_now()) {
+        g_cursor_virt = 0;
+        ret = g_scpos_orig ? g_scpos_orig(x, y) : TRUE;
+    } else {
+        POINT real;
+        g_cursor_base.x = x, g_cursor_base.y = y;
+        g_cursor_real0 = (g_gcpos_orig && g_gcpos_orig(&real)) ? real : g_cursor_base;
+        g_cursor_virt = 1; /* swallowed: the real cursor stays where the user put it */
+        ret = TRUE;
+    }
+    InterlockedDecrement(&g_cursor_inflight);
+    return ret;
+}
+static BOOL WINAPI ad_get_cursor_pos(POINT *p) {
+    BOOL ret;
+    InterlockedIncrement(&g_cursor_inflight);
+    if (ad_in_race_now()) {
+        g_cursor_virt = 0;
+        ret = g_gcpos_orig ? g_gcpos_orig(p) : FALSE;
+    } else if (g_cursor_virt && g_gcpos_orig && p) {
+        POINT real;
+        ret = g_gcpos_orig(&real);
+        if (ret) /* centre plus the movement since the last recentre */
+            p->x = g_cursor_base.x + (real.x - g_cursor_real0.x),
+            p->y = g_cursor_base.y + (real.y - g_cursor_real0.y);
+    } else
+        ret = g_gcpos_orig ? g_gcpos_orig(p) : FALSE;
+    InterlockedDecrement(&g_cursor_inflight);
+    return ret;
+}
+static int WINAPI ad_show_cursor(BOOL show) {
+    int ret;
+    InterlockedIncrement(&g_cursor_inflight);
+    if (ad_in_race_now()) {
+        ret = g_showcursor_orig ? g_showcursor_orig(show) : g_cursor_count;
+        g_cursor_count = ret;
+    } else if (!show)
+        ret = g_cursor_count; /* never hide outside a race */
+    else if (g_cursor_count < 0 && g_showcursor_orig)
+        ret = g_cursor_count = g_showcursor_orig(TRUE); /* uncover a race hide */
+    else
+        ret = g_cursor_count; /* don't accumulate the menu release's +1s */
+    InterlockedDecrement(&g_cursor_inflight);
+    return ret;
+}
+static HWND WINAPI ad_set_capture(HWND h) {
+    HWND ret;
+    InterlockedIncrement(&g_cursor_inflight);
+    ret = ad_in_race_now() ? (g_setcapture_orig ? g_setcapture_orig(h) : h) : h;
+    InterlockedDecrement(&g_cursor_inflight);
+    return ret;
+}
+
+static void maybe_hook_cursor(void) {
+    static const char *const names[4] = {"GetCursorPos", "SetCursorPos", "ShowCursor", "SetCapture"};
+    static void *const hooks[4] = {(void *)ad_get_cursor_pos, (void *)ad_set_cursor_pos,
+                                   (void *)ad_show_cursor, (void *)ad_set_capture};
+    static int tried, patched;
+    BYTE *base;
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_IMPORT_DESCRIPTOR *desc;
+    if (tried) return;
+    tried = 1;
+    {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        if (!GetPrivateProfileIntA("overlay", "free_cursor", 1, path)) {
+            say("cursor: free_cursor = 0, the game keeps its menu cursor lock");
             return;
         }
-        if (g_paste_frame < g_paste_until_frame) return;
-        g_paste_delay = 0;
     }
-    /* Burst: every queued key event now, in this one frame. */
-    while (g_paste_index < g_paste_count) {
-        k = &g_paste_keys[g_paste_index++];
-        if (k->altgr) type_scan(g_paste_altgr_scan, 0);
-        if (k->shift) type_scan(g_paste_shift_scan, 0);
-        type_scan(k->scan, 0);
-        type_scan(k->scan, 1);
-        if (k->shift) type_scan(g_paste_shift_scan, 1);
-        if (k->altgr) type_scan(g_paste_altgr_scan, 1);
-    }
-    g_paste_count = 0;
-    g_paste_phase = 0;
-    g_paste_index = 0;
-}
-
-/* Keystroke sampler (2026-12-12): timestamps the user's own typing
-   on the login screen to tune paste timings from measured holds and
-   gaps instead of guesses. Edges are sampled once per Present, so
-   values carry a frame of quantization; percentiles smooth that.
-   Summaries are logged after 2 s idle. Our own injected paste keys
-   and Ctrl/Alt chords are not sampled. */
-static double ks_now_ms(void) {
-    static LARGE_INTEGER freq;
-    LARGE_INTEGER t;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t);
-    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
-}
-
-#define KS_MAX 1024
-static int g_ks_hold[KS_MAX], g_ks_gap[KS_MAX], g_ks_rep[KS_MAX], g_ks_shift[KS_MAX];
-static int g_ks_nhold, g_ks_ngap, g_ks_nrep, g_ks_nshift;
-static BYTE g_ks_prev[256];
-static double g_ks_down_t[256], g_ks_up_t[256];
-static double g_ks_last_up, g_ks_last_activity, g_ks_shift_down_t;
-static int g_ks_dirty, g_ks_shift_pending;
-
-static void ks_push(int *arr, int *n, int v) {
-    if (*n < KS_MAX) arr[(*n)++] = v;
-}
-
-static int ks_cmp(const void *a, const void *b) {
-    return *(const int *)a - *(const int *)b;
-}
-
-static void ks_append(char *buf, size_t cap, const char *what, int *arr, int n) {
-    char tmp[80];
-    size_t used;
-    if (!n) return;
-    qsort(arr, (size_t)n, sizeof(int), ks_cmp);
-    snprintf(tmp, sizeof tmp, "%s min%d p10=%d med%d max%d (n%d)  ", what, arr[0],
-             arr[n / 10], arr[n / 2], arr[n - 1], n);
-    used = strlen(buf);
-    if (used < cap - 1) strncat(buf, tmp, cap - used - 1);
-}
-
-static int ks_trackable(int vk) {
-    return (vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z') || vk == VK_SPACE ||
-           (vk >= 0xBA && vk <= 0xE2);
-}
-
-static void ks_poll(void) {
-    double now;
-    int ctrlalt, shift_down;
-    if (g_paste_count || !game_has_focus() || !login_screen_up()) return;
-    now = ks_now_ms();
-    ctrlalt = (GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState(VK_MENU) & 0x8000);
-    shift_down = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-    if (shift_down && !g_ks_shift_pending && !g_ks_prev[VK_SHIFT]) {
-        g_ks_shift_down_t = now;
-        g_ks_shift_pending = 1;
-    }
-    if (!shift_down) g_ks_shift_pending = 0;
-    g_ks_prev[VK_SHIFT] = (BYTE)shift_down;
-    for (int vk = 0x20; vk <= 0xFE; vk++) {
-        int down;
-        if (!ks_trackable(vk)) continue;
-        down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-        if (down && !g_ks_prev[vk]) {
-            if (!ctrlalt) {
-                g_ks_down_t[vk] = now;
-                if (g_ks_up_t[vk] > 0 && now > g_ks_up_t[vk])
-                    ks_push(g_ks_rep, &g_ks_nrep, (int)(now - g_ks_up_t[vk]));
-                else if (g_ks_last_up > 0 && now > g_ks_last_up)
-                    ks_push(g_ks_gap, &g_ks_ngap, (int)(now - g_ks_last_up));
-                if (shift_down && g_ks_shift_pending) {
-                    ks_push(g_ks_shift, &g_ks_nshift, (int)(now - g_ks_shift_down_t));
-                    g_ks_shift_pending = 0;
-                }
-                g_ks_dirty = 1;
-                g_ks_last_activity = now;
-            }
-        } else if (!down && g_ks_prev[vk]) {
-            if (g_ks_down_t[vk] > 0) {
-                ks_push(g_ks_hold, &g_ks_nhold, (int)(now - g_ks_down_t[vk]));
-                g_ks_up_t[vk] = now;
-                g_ks_last_up = now;
-                g_ks_down_t[vk] = 0;
+    base = (BYTE *)GetModuleHandleA(NULL);
+    dos = (IMAGE_DOS_HEADER *)base;
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    desc = (IMAGE_IMPORT_DESCRIPTOR *)(base +
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+    for (; desc->Name; desc++) {
+        IMAGE_THUNK_DATA *ft, *ot;
+        int k;
+        if (_stricmp((const char *)base + desc->Name, "user32.dll") || !desc->FirstThunk ||
+            !desc->OriginalFirstThunk)
+            continue;
+        ft = (IMAGE_THUNK_DATA *)(base + desc->FirstThunk);
+        ot = (IMAGE_THUNK_DATA *)(base + desc->OriginalFirstThunk);
+        for (; ft->u1.Function; ft++, ot++) {
+            const char *name;
+            if (ot->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
+            name = (const char *)base + ot->u1.AddressOfData + 2; /* skip the hint */
+            for (k = 0; k < 4; k++) {
+                DWORD old;
+                if (strcmp(name, names[k]) || g_cursor_slots[k] ||
+                    ft->u1.Function == (UINT_PTR)hooks[k])
+                    continue;
+                if (!VirtualProtect(&ft->u1.Function, sizeof ft->u1.Function, PAGE_READWRITE, &old))
+                    continue;
+                g_cursor_slots[k] = &ft->u1.Function;
+                g_cursor_saved[k] = (void *)ft->u1.Function;
+                ft->u1.Function = (UINT_PTR)hooks[k];
+                VirtualProtect(&ft->u1.Function, sizeof ft->u1.Function, old, &old);
+                patched++;
+                say("cursor: hooked %s outside races", names[k]);
             }
         }
-        g_ks_prev[vk] = (BYTE)down;
     }
-    if (g_ks_dirty && g_ks_last_activity > 0 && now - g_ks_last_activity > 2000 &&
-        g_ks_nhold + g_ks_ngap + g_ks_nrep >= 5) {
-        char buf[512] = "";
-        ks_append(buf, sizeof buf, "hold:", g_ks_hold, g_ks_nhold);
-        ks_append(buf, sizeof buf, "gap:", g_ks_gap, g_ks_ngap);
-        ks_append(buf, sizeof buf, "repeat:", g_ks_rep, g_ks_nrep);
-        ks_append(buf, sizeof buf, "shiftlead:", g_ks_shift, g_ks_nshift);
-        say("keysample: %s", buf);
-        g_ks_nhold = g_ks_ngap = g_ks_nrep = g_ks_nshift = 0;
-        g_ks_dirty = 0;
-        g_ks_last_up = 0;
-        memset(g_ks_down_t, 0, sizeof g_ks_down_t);
-        memset(g_ks_up_t, 0, sizeof g_ks_up_t);
+    if (!patched) {
+        say("cursor: no user32 cursor imports found; the menu lock stays");
+        return;
+    }
+    /* Point each original at the slot we replaced (they are the game's). */
+    g_gcpos_orig = (AdGetCursorPosFn)g_cursor_saved[0];
+    g_scpos_orig = (AdSetCursorPosFn)g_cursor_saved[1];
+    g_showcursor_orig = (AdShowCursorFn)g_cursor_saved[2];
+    g_setcapture_orig = (AdSetCaptureFn)g_cursor_saved[3];
+    /* Normalise the game's real cursor counter to visible (0): it may
+       have acquired before this hook (a hot injection mid-menu). */
+    if (g_showcursor_orig) {
+        int v = g_showcursor_orig(TRUE), guard = 0;
+        while (v < 0 && guard++ < 20) v = g_showcursor_orig(TRUE);
+        while (v > 0 && guard++ < 40) v = g_showcursor_orig(FALSE);
+        g_cursor_count = v;
     }
 }
 
+/* The game window's handle (its largest visible window), for the
+   race-start raise below. */
+static HWND g_game_window;
+static LONG g_game_window_area;
+static BOOL CALLBACK find_game_window_cb(HWND w, LPARAM unused) {
+    DWORD pid = 0;
+    RECT r;
+    LONG area;
+    (void)unused;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(w) || !GetWindowRect(w, &r)) return TRUE;
+    area = (LONG)(r.right - r.left) * (r.bottom - r.top);
+    if (area > g_game_window_area) g_game_window_area = area, g_game_window = w;
+    return TRUE;
+}
+static HWND game_window(void) {
+    g_game_window = NULL, g_game_window_area = 0;
+    EnumWindows(find_game_window_cb, 0);
+    return g_game_window;
+}
+/* Idle cursor over the game window: with the menu lock gone the cursor
+   is a normal visible cursor everywhere, so park it fat-fingered over
+   the game and it hides itself after a few seconds still, and reappears
+   the moment it moves or the game loses focus. In a race the game hides
+   and recentres it itself, so this never manages the cursor there (its
+   own ShowCursor counter is resynced by the hook's racing branch). */
+static int cursor_idle_ms(void) {
+    static int ms = -1;
+    if (ms < 0) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        ms = GetPrivateProfileIntA("overlay", "cursor_idle_ms", 3000, path);
+        if (ms < 0 || ms > 60000) ms = 3000;
+        say("cursor: idle-hide over the game window after %d ms (0 = off)", ms);
+    }
+    return ms;
+}
+static HWND g_idle_window;
+static RECT g_idle_rect;
+static int cursor_over_game(const POINT *p) {
+    if (!g_idle_window || !IsWindow(g_idle_window)) {
+        g_idle_window = game_window();
+        if (!g_idle_window) return 0;
+    }
+    return GetWindowRect(g_idle_window, &g_idle_rect) && PtInRect(&g_idle_rect, *p);
+}
+/* Show/hide the real cursor until its counter actually flips (another
+   tenant of this process, Steam's overlay, adjusts it untracked). */
+static void cursor_hide_real(void) {
+    int v, guard = 0;
+    do
+        v = ShowCursor(FALSE);
+    while (v >= 0 && ++guard < 4);
+    g_cursor_count = v;
+}
+static void cursor_show_real(void) {
+    int v, guard = 0;
+    do
+        v = ShowCursor(TRUE);
+    while (v < 0 && ++guard < 4);
+    g_cursor_count = v;
+}
+
+static void cursor_idle_drive(int racing) {
+    static POINT last_pos;
+    static DWORD last_move;
+    static int have_pos, idle_hidden, idle_shown, was_over;
+    POINT pos;
+    DWORD now = GetTickCount();
+    int idle_ms = cursor_idle_ms();
+    if (!GetCursorPos(&pos)) return;
+    if (racing || !idle_ms) { /* the game manages the cursor in a race */
+        last_pos = pos, last_move = now, have_pos = 1, idle_hidden = 0, was_over = 0;
+        return;
+    }
+    if (!game_has_focus()) {
+        if (idle_hidden && !idle_shown) {
+            cursor_show_real();
+            idle_shown = 1;
+        }
+        idle_hidden = 0, last_pos = pos, last_move = now, have_pos = 1, was_over = 0;
+        return;
+    }
+    {
+        int over = cursor_over_game(&pos);
+        if (!have_pos || pos.x != last_pos.x || pos.y != last_pos.y) {
+            CURSORINFO ci;
+            int hidden;
+            ci.cbSize = sizeof ci;
+            hidden = GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING);
+            /* Back to the window's centre counts as a move like any
+               other (the game warps it there at transitions): it resets
+               the idle timer below and shows a hidden cursor again. */
+            int at_centre = over && pos.x == (g_idle_rect.left + g_idle_rect.right) / 2 &&
+                            pos.y == (g_idle_rect.top + g_idle_rect.bottom) / 2;
+            if (over && !was_over && !at_centre) {
+                /* First move into the game window (or starting already
+                   over it): the cursor starts off hidden. Further moves
+                   inside show it again (below, from the next move on). */
+                if (!idle_hidden) cursor_hide_real();
+                say("cursor: move into the game window, starting hidden (count %d)", (int)g_cursor_count);
+                idle_hidden = 1, idle_shown = 0;
+            } else if ((idle_hidden || hidden) && !idle_shown) {
+                cursor_show_real(); /* moving again: show it */
+                say("cursor: move shows cursor (count %d)", (int)g_cursor_count);
+                idle_shown = 1, idle_hidden = 0;
+            }
+            if (!hidden && !idle_hidden) idle_shown = 0;
+            if (!over) idle_hidden = 0; /* moved out: the show above stands */
+            was_over = over, last_pos = pos, last_move = now, have_pos = 1;
+            return;
+        }
+        was_over = over;
+        if (!idle_hidden && now - last_move >= (DWORD)idle_ms && over) {
+            cursor_hide_real();
+            say("cursor: idle-hide over the game window (count %d)", (int)g_cursor_count);
+            idle_hidden = 1, idle_shown = 0;
+        }
+    }
+}
+
+/* Bring the game to the front: reserved for a race starting, when its
+   input capture resumes. A background process's SetForegroundWindow is
+   refused, hence the attach to the foreground thread's input queue. */
+static void focus_game_window(void) {
+    HWND w = game_window(), fg;
+    DWORD fg_tid, my_tid;
+    BOOL attached = FALSE;
+    if (!w) return;
+    fg = GetForegroundWindow();
+    if (fg == w) {
+        SetWindowPos(w, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return;
+    }
+    fg_tid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+    my_tid = GetCurrentThreadId();
+    if (fg_tid && fg_tid != my_tid) attached = AttachThreadInput(fg_tid, my_tid, TRUE);
+    SetWindowPos(w, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    SetForegroundWindow(w);
+    if (attached) AttachThreadInput(fg_tid, my_tid, FALSE);
+    say("race start: game window brought to front");
+}
 
 static void overlay(IDirect3DDevice9 *d) {
+    maybe_hook_bind();
+    maybe_boot_start();
+    maybe_hook_xinput();
+    maybe_hook_autodrive();
+#ifdef OVERLAY_DEV
+    maybe_hook_route_prompt();
+#endif
+    maybe_hook_cursor();
     paste_drive();
     ks_poll();
+    { /* Log the game's own takeover edges (the hook latches its entry
+         flags; see ad_hook_selector). */
+        static int game_was;
+        int game_now = g_ad_game_driving;
+        if (game_now != game_was) {
+            say("auto-drive: %s", game_now ? "the game is driving your car (grey)"
+                                           : "the game handed your car back");
+            game_was = game_now;
+        }
+    }
+    /* Released builds: an online race turns a persisted auto-drive off
+       for good (the hook already refuses to engage here). F11 in the
+       menu before the race cannot revive it mid-race either (below). */
+    if (g_autodrive && ad_online_blocked() && race_active_now()) {
+        char path[MAX_PATH];
+        g_autodrive = 0;
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        WritePrivateProfileStringA("overlay", "autodrive", "0", path);
+        say("auto-drive off: released builds do not drive online");
+        ad_notice("AUTO-DRIVE OFF (ONLINE)");
+    }
+    /* The one moment the game window may retake the front: a race
+       starting (its input capture resumes with it). Loads, resets and
+       menus never raise it (see cover_monitor). */
+    {
+        static int race_was_active;
+        int race_now = ad_in_race_now();
+        if (race_now && !race_was_active) focus_game_window();
+        race_was_active = race_now;
+        cursor_idle_drive(race_now);
+    }
     if (game_has_focus()) {
         if (key_pressed(VK_F8)) g_visible = !g_visible;
         if (key_pressed(VK_F7)) {
@@ -3322,9 +3819,90 @@ static void overlay(IDirect3DDevice9 *d) {
             snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
             WritePrivateProfileStringA("overlay", "units", g_mph ? "mph" : "kmh", path);
         }
-        if (key_pressed(VK_F9)) g_zoom = (g_zoom + 1) % 5;
         if (key_pressed(VK_F10)) g_debug = !g_debug;
-        if (!g_paste_count && key_pressed('V') && (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        if (key_pressed(VK_F11)) {
+            if (g_ad_game_driving) {
+                /* Locked: the game is driving, so there is nothing of
+                   ours to switch off (or on) until it hands back. */
+                say("auto-drive: F11 locked while the game is driving");
+                ad_notice("LOCKED: GAME IS DRIVING");
+            } else if (!g_autodrive && ad_online_blocked() && race_active_now()) {
+                say("auto-drive: refused online in a released build");
+                ad_notice("AUTO-DRIVE UNAVAILABLE ONLINE");
+            } else {
+                char path[MAX_PATH];
+                g_autodrive = !g_autodrive;
+                snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+                WritePrivateProfileStringA("overlay", "autodrive", g_autodrive ? "1" : "0", path);
+                say("auto-drive %s (F11)", g_autodrive ? "on" : "off");
+                if (g_autodrive) g_ad_anim_t0 = GetTickCount(); /* ring sweeps in */
+                ad_notice(g_autodrive ? "AUTO-DRIVE ON" : "AUTO-DRIVE OFF");
+            }
+        }
+#ifdef OVERLAY_DEV
+        { /* Dev only, no HUD prompt (documented in the README's dev
+             section): F9 toggles auto route switch. Route switch is an
+             L2 powerplay, so this taps RShift only (RCtrl is L1 and
+             would fire the wrong powerplay) - and only while the game's
+             own route-switch prompt is showing: route_hook_show stamps
+             g_route_prompt_tick each time the HUD puts that prompt up
+             (its TEXT_TRIGGER_ROUTE_SWITCHER case). Pulses are
+             synthetic, so the game's device poll sees them - manual
+             driving directly, and under auto-drive through the button
+             merge in ad_hook_selector (RShift is sample +0xBC). The
+             game fires the switch when the prompt is up and the power
+             level is ready; the section flips it causes show in the log
+             via note_section. */
+            static int route_auto;
+            static DWORD route_next, route_up_at, route_logged_at;
+            static LONG route_logged_tick;
+            DWORD now = GetTickCount();
+            LONG pt = g_route_prompt_tick;
+            if (pt && pt != route_logged_tick && (LONG)(now - route_logged_at) > 2000) {
+                route_logged_tick = pt;
+                route_logged_at = now;
+                say("dev: route-switch prompt shown");
+            }
+            /* The prompt counts as up for 4 s after it was shown (the
+               game re-shows it while you are in the trigger zone). */
+            int prompt_up = pt && (LONG)(now - (DWORD)pt) >= 0 &&
+                            (DWORD)(now - (DWORD)pt) < 4000;
+            if (key_pressed(VK_F9)) {
+                route_auto = !route_auto;
+                if (route_up_at) keybd_event(VK_RSHIFT, 0, KEYEVENTF_KEYUP, 0);
+                route_up_at = 0;
+                route_next = now;
+                say("dev: auto route switch %s (F9)", route_auto ? "on" : "off");
+            }
+            if (route_auto) {
+                if (route_up_at) {
+                    if ((LONG)(now - route_up_at) >= 0) {
+                        keybd_event(VK_RSHIFT, 0, KEYEVENTF_KEYUP, 0);
+                        route_up_at = 0;
+                        route_next = now + 700;
+                    }
+                } else if (prompt_up && (LONG)(now - route_next) >= 0) {
+                    keybd_event(VK_RSHIFT, 0, 0, 0);
+                    route_up_at = now + 180;
+                }
+            }
+        }
+#endif
+        if (g_autodrive && ad_in_race_now() && ad_steering_input()) {
+            if (g_ad_game_driving) {
+                /* Locked as with F11: steering does not take the car
+                   from a takeover the game started. */
+                ad_notice("LOCKED: GAME IS DRIVING");
+            } else {
+                char path[MAX_PATH];
+                g_autodrive = 0;
+                snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+                WritePrivateProfileStringA("overlay", "autodrive", "0", path);
+                say("auto-drive off: steering input takes over (F11)");
+                ad_notice("AUTO-DRIVE OFF");
+            }
+        }
+        if (!paste_in_progress() && key_pressed('V') && (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
             !race_active_now())
             paste_clipboard();
     }
@@ -3397,8 +3975,13 @@ static void cover_monitor(HWND window) {
     RECT r = info.rcMonitor;
     SetWindowLongA(window, GWL_STYLE, WS_POPUP | WS_VISIBLE);
     SetWindowLongA(window, GWL_EXSTYLE, GetWindowLongA(window, GWL_EXSTYLE) & ~(WS_EX_TOPMOST | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME));
-    SetWindowPos(window, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    /* Neither HWND_TOP nor SWP_SHOWWINDOW: a reset (every load converts
+       the game's fullscreen request) must size the window without
+       raising it over, or reactivating it from, the app the player
+       alt-tabbed to - otherwise no other app stays open above the game
+       on this monitor. The game shows its own window. */
+    SetWindowPos(window, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOZORDER | SWP_FRAMECHANGED);
 }
 
 /* The last mode the device was created or reset to. A Reset to a different
@@ -3917,7 +4500,36 @@ static void ui_install(IDirect3DDevice9 *d) {
 
 static void unhook(void) {
     DWORD old;
+    int ci;
+    for (ci = 0; ci < 4; ci++) {
+        if (!g_cursor_slots[ci]) continue;
+        if (VirtualProtect(g_cursor_slots[ci], 4, PAGE_READWRITE, &old)) {
+            memcpy(g_cursor_slots[ci], &g_cursor_saved[ci], 4);
+            VirtualProtect(g_cursor_slots[ci], 4, old, &old);
+        }
+        g_cursor_slots[ci] = NULL;
+    }
     ui_uninstall();
+    if (g_ad_state == 1) {
+        BYTE *fn = (BYTE *)(UINT_PTR)AD_SELECTOR;
+        if (VirtualProtect(fn, 6, PAGE_EXECUTE_READWRITE, &old)) {
+            memcpy(fn, g_ad_saved, 6);
+            VirtualProtect(fn, 6, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), fn, 6);
+        }
+        g_ad_state = 0;
+    }
+#ifdef OVERLAY_DEV
+    if (g_route_state == 1) {
+        BYTE *fn = (BYTE *)(UINT_PTR)ROUTE_SHOW_MSG;
+        if (VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &old)) {
+            memcpy(fn, g_route_saved, 5);
+            VirtualProtect(fn, 5, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), fn, 5);
+        }
+        g_route_state = 0;
+    }
+#endif
     if (g_chained && VirtualProtect(g_chained, 5, PAGE_EXECUTE_READWRITE, &old)) {
         InterlockedExchange((volatile LONG *)(g_chained + 1), g_chained_old);
         VirtualProtect(g_chained, 5, old, &old);
@@ -4025,6 +4637,12 @@ static void overlay_start(void) {
     snprintf(path, sizeof path, "%s\\overlay.log", g_dir);
     g_log = fopen(path, "a");
     say("loaded into pid %lu", GetCurrentProcessId());
+    /* At load, not at the first frame: the game caches its XInputGetState
+       pointer during its own start-up, and a hook installed afterwards
+       never sees a call. Everything here only reads memory, patches the
+       IAT and starts threads that peek and Sleep. */
+    maybe_boot_start();
+    maybe_hook_xinput();
     HANDLE thread = CreateThread(NULL, 0, install, NULL, 0, NULL);
     if (thread) CloseHandle(thread);
 }
@@ -4037,7 +4655,11 @@ static void overlay_cleanup(void) {
     if (g_map_rt) say("map render target not released (no frame drawn): a Reset will fail");
     g_unloading = 1;
     unhook();
-    for (int i = 0; i < 400 && g_inflight; i++) Sleep(5);
+    for (int i = 0; i < 400 && (g_inflight || g_ad_inflight || g_cursor_inflight
+#ifdef OVERLAY_DEV
+                                 || g_route_inflight
+#endif
+                                 ); i++) Sleep(5);
     Sleep(50);
     /* the heap memory, which the game's process keeps otherwise */
     for (int i = 0; i < L_COUNT; i++) {
@@ -4177,60 +4799,5 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     return TRUE;
 }
 
-/* ---- dinput8.dll proxy --------------------------------------------------
-
-   Named dinput8.dll next to SplitSecond.exe, this DLL is what the game
-   loads for DirectInput; dinput8.def exports these, and each passes the call
-   on to the system's dinput8.dll (System32, or SysWOW64 for this 32-bit
-   game: GetSystemDirectory gives the right one). Loaded on the first call,
-   never from DllMain. */
-
-static HMODULE g_dinput8;
-
-static FARPROC real_dinput8(const char *name) {
-    if (!g_dinput8) {
-        char path[MAX_PATH];
-        UINT n = GetSystemDirectoryA(path, MAX_PATH);
-        if (!n || n + 13 > MAX_PATH) return NULL;
-        strcat(path, "\\dinput8.dll");
-        HMODULE m = LoadLibraryA(path);
-        if (!m) {
-            say("could not load %s: DirectInput will fail", path);
-            return NULL;
-        }
-        g_dinput8 = m;
-    }
-    return GetProcAddress(g_dinput8, name);
-}
-
-HRESULT WINAPI proxy_DirectInput8Create(HINSTANCE instance, DWORD version, REFIID riid, LPVOID *out,
-                                        LPUNKNOWN outer) {
-    typedef HRESULT(WINAPI * Fn)(HINSTANCE, DWORD, REFIID, LPVOID *, LPUNKNOWN);
-    Fn fn = (Fn)real_dinput8("DirectInput8Create");
-    return fn ? fn(instance, version, riid, out, outer) : E_FAIL;
-}
-
-HRESULT WINAPI proxy_DllCanUnloadNow(void) {
-    typedef HRESULT(WINAPI * Fn)(void);
-    Fn fn = (Fn)real_dinput8("DllCanUnloadNow");
-    return fn ? fn() : S_FALSE;
-}
-
-HRESULT WINAPI proxy_DllGetClassObject(REFCLSID clsid, REFIID riid, LPVOID *out) {
-    typedef HRESULT(WINAPI * Fn)(REFCLSID, REFIID, LPVOID *);
-    Fn fn = (Fn)real_dinput8("DllGetClassObject");
-    return fn ? fn(clsid, riid, out) : E_FAIL;
-}
-
-HRESULT WINAPI proxy_DllRegisterServer(void) {
-    typedef HRESULT(WINAPI * Fn)(void);
-    Fn fn = (Fn)real_dinput8("DllRegisterServer");
-    return fn ? fn() : E_FAIL;
-}
-
-HRESULT WINAPI proxy_DllUnregisterServer(void) {
-    typedef HRESULT(WINAPI * Fn)(void);
-    Fn fn = (Fn)real_dinput8("DllUnregisterServer");
-    return fn ? fn() : E_FAIL;
-}
-
+/* The dinput8 proxy section lives in proxy.c (kept separate: it only needs the
+   helpers in overlay_internal.h). */
