@@ -3657,8 +3657,8 @@ static int cursor_idle_ms(void) {
     if (ms < 0) {
         char path[MAX_PATH];
         snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
-        ms = GetPrivateProfileIntA("overlay", "cursor_idle_ms", 3000, path);
-        if (ms < 0 || ms > 60000) ms = 3000;
+        ms = GetPrivateProfileIntA("overlay", "cursor_idle_ms", 2000, path);
+        if (ms < 0 || ms > 60000) ms = 2000;
         say("cursor: idle-hide over the game window after %d ms (0 = off)", ms);
     }
     return ms;
@@ -3692,13 +3692,14 @@ static void cursor_show_real(void) {
 static void cursor_idle_drive(int racing) {
     static POINT last_pos;
     static DWORD last_move;
-    static int have_pos, idle_hidden, idle_shown, was_over;
+    static int have_pos, idle_hidden, idle_shown, was_over, entry_done;
     POINT pos;
     DWORD now = GetTickCount();
     int idle_ms = cursor_idle_ms();
     if (!GetCursorPos(&pos)) return;
     if (racing || !idle_ms) { /* the game manages the cursor in a race */
-        last_pos = pos, last_move = now, have_pos = 1, idle_hidden = 0, was_over = 0;
+        last_pos = pos, last_move = now, have_pos = 1, idle_hidden = 0;
+        was_over = cursor_over_game(&pos); /* geometry only, not focus */
         return;
     }
     if (!game_has_focus()) {
@@ -3706,11 +3707,27 @@ static void cursor_idle_drive(int racing) {
             cursor_show_real();
             idle_shown = 1;
         }
-        idle_hidden = 0, last_pos = pos, last_move = now, have_pos = 1, was_over = 0;
+        idle_hidden = 0, last_pos = pos, last_move = now, have_pos = 1;
+        was_over = cursor_over_game(&pos);
         return;
     }
     {
         int over = cursor_over_game(&pos);
+        if (over && !entry_done) {
+            CURSORINFO ci0;
+            entry_done = 1;
+            ci0.cbSize = sizeof ci0;
+            if (!idle_hidden && GetCursorInfo(&ci0) && (ci0.flags & CURSOR_SHOWING)) {
+                /* First focused frame over the window this launch: a
+                   visible cursor parked here (centre included) starts
+                   hidden. Later entries hide only on a real boundary
+                   crossing, so regaining focus never hides instantly. */
+                cursor_hide_real();
+                say("cursor: move into the game window, starting hidden (count %d)", (int)g_cursor_count);
+                idle_hidden = 1, idle_shown = 0, last_pos = pos, last_move = now, have_pos = 1, was_over = 1;
+                return;
+            }
+        }
         if (!have_pos || pos.x != last_pos.x || pos.y != last_pos.y) {
             CURSORINFO ci;
             int hidden;
@@ -3718,10 +3735,14 @@ static void cursor_idle_drive(int racing) {
             hidden = GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING);
             /* Back to the window's centre counts as a move like any
                other (the game warps it there at transitions): it resets
-               the idle timer below and shows a hidden cursor again. */
+               the idle timer below and shows a hidden cursor again. A
+               cursor that is already visible and parked at the centre
+               on entry (the game warps it there before the hooks land,
+               at startup) is not that case: it hides like any other
+               first entry, below. */
             int at_centre = over && pos.x == (g_idle_rect.left + g_idle_rect.right) / 2 &&
                             pos.y == (g_idle_rect.top + g_idle_rect.bottom) / 2;
-            if (over && !was_over && !at_centre) {
+            if (over && !was_over && (!at_centre || (!idle_hidden && !hidden))) {
                 /* First move into the game window (or starting already
                    over it): the cursor starts off hidden. Further moves
                    inside show it again (below, from the next move on). */
@@ -3750,7 +3771,7 @@ static void cursor_idle_drive(int racing) {
 /* Bring the game to the front: reserved for a race starting, when its
    input capture resumes. A background process's SetForegroundWindow is
    refused, hence the attach to the foreground thread's input queue. */
-static void focus_game_window(void) {
+void focus_game_window(void) {
     HWND w = game_window(), fg;
     DWORD fg_tid, my_tid;
     BOOL attached = FALSE;
@@ -4651,6 +4672,7 @@ static void overlay_start(void) {
 
 static void overlay_cleanup(void) {
     /* FreeLibrary (eject.exe): restore Present and let calls in flight leave. */
+    boot_quiesce(); /* no boot thread may still run this code after unload */
     g_release_rt = 1; /* the next frame releases the map's render target */
     g_release_all = 1; /* and the font's texture */
     for (int i = 0; i < 100 && (g_map_rt || g_texture); i++) Sleep(10);

@@ -59,6 +59,7 @@ static XInputGetCapsFn g_xinput_get_caps_orig;
 static volatile LONG g_boot_user;
 static volatile LONG g_intro_active;
 static volatile LONG g_boot_menu_active;
+static volatile LONG g_boot_threads; /* boot watch threads still running */
 static volatile LONG g_title_done;
 static DWORD g_boot_t0;
 static DWORD g_title_seen;
@@ -164,6 +165,7 @@ static DWORD WINAPI boot_intro_watch(LPVOID unused) {
                 "(XInputGetState polled %ld times, A presented %ld)",
                 (GetTickCount() - g_boot_t0) / 1000.0, (long)g_xinput_calls,
                 (long)g_xinput_taps);
+            InterlockedDecrement(&g_boot_threads);
             return 0;
         }
         if (peek(BOOT_INTRO_DONE, &done, 1) && done) {
@@ -172,6 +174,7 @@ static DWORD WINAPI boot_intro_watch(LPVOID unused) {
                 "(XInputGetState polled %ld times, A presented %ld)",
                 (GetTickCount() - g_boot_t0) / 1000.0, (long)g_xinput_calls,
                 (long)g_xinput_taps);
+            InterlockedDecrement(&g_boot_threads);
             return 0;
         }
         tap = boot_tap_now();
@@ -193,6 +196,7 @@ static DWORD WINAPI boot_intro_watch(LPVOID unused) {
     say("[boot] intro: the intro end was not seen within %d s; the taps stop "
         "(XInputGetState polled %ld times, A presented %ld)",
         BOOT_INTRO_TIMEOUT_MS / 1000, (long)g_xinput_calls, (long)g_xinput_taps);
+    InterlockedDecrement(&g_boot_threads);
     return 0;
 }
 
@@ -348,6 +352,7 @@ static DWORD WINAPI boot_menu_watch(LPVOID unused) {
     (void)unused;
     if (!boot_hook_title()) {
         g_boot_menu_active = 0;
+        InterlockedDecrement(&g_boot_threads);
         return 0;
     }
     say("[boot] boot_to_menu on: the title screen's Press Start is passed for pad 0");
@@ -401,6 +406,7 @@ static DWORD WINAPI boot_menu_watch(LPVOID unused) {
         if (f.screen == 9 && f.screen_state == 2 && f.layer != 0x18) {
             say("[boot] main menu reached after %.1f s with no button pressed",
                 (GetTickCount() - g_boot_t0) / 1000.0);
+            focus_game_window(); /* unfocused, Windows keeps the loading cursor up */
             g_boot_menu_active = 0;
             break;
         }
@@ -411,11 +417,43 @@ static DWORD WINAPI boot_menu_watch(LPVOID unused) {
         }
         Sleep(30);
     }
+    InterlockedDecrement(&g_boot_threads);
     return 0;
 }
 
 static int g_xinput_hook_tried;
 static int g_boot_started;
+
+/* The boot bypass belongs to the copy that loads while the game boots.
+   A dev copy injected over a running game must not start it again: at
+   the main menu the title screen's Press Start pass calls its start
+   function on a screen the game has already left, and the game crashes
+   in a string assign (game RVA 0x12F6B2, a write through a null
+   `this`). The named marker survives this copy and the next one. */
+static HANDLE g_boot_once;
+static int boot_done_in_process(void) {
+    char name[64];
+    FILETIME created, exited, kernel_time, user_time, now;
+    ULONGLONG age_ms = 0;
+    _snprintf(name, sizeof name, "Local\\splitsecpclive-boot-%lu", GetCurrentProcessId());
+    g_boot_once = CreateMutexA(NULL, FALSE, name);
+    if (g_boot_once && GetLastError() == ERROR_ALREADY_EXISTS) {
+        say("[boot] a copy already ran the boot bypass in this process; not arming it again");
+        return 1;
+    }
+    if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel_time, &user_time)) {
+        GetSystemTimeAsFileTime(&now);
+        age_ms = ((((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime) -
+                  (((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime)) /
+                 10000;
+        if (age_ms > 60000) {
+            say("[boot] the game has run %.0f s already; the boot bypass stays off",
+                age_ms / 1000.0);
+            return 1;
+        }
+    }
+    return 0;
+}
 
 /* Every export-table and IAT entry patched below is recorded here so
    boot_unhook_xinput can restore it: a taken-over or ejected copy
@@ -611,12 +649,29 @@ void boot_unhook_xinput(void) {
     g_boot_iat_n = 0;
 }
 
+/* Stop the boot watch threads and wait for them to leave (called
+   from overlay_cleanup): a thread still running this code after the
+   module unloads crashes the game. The intro thread can otherwise
+   stay asleep in its loop for the full 150 s playlist. */
+void boot_quiesce(void) {
+    int i;
+    if (!g_boot_threads) return;
+    InterlockedExchange(&g_boot_user, 1);
+    g_intro_active = 0;
+    g_boot_menu_active = 0;
+    boot_send_enter(0); /* release a tap the intro thread may be holding */
+    for (i = 0; i < 500 && g_boot_threads > 0; i++) Sleep(10);
+    say(i < 500 ? "[boot] boot threads stopped for unload"
+                : "[boot] boot threads still running after 5 s");
+}
+
 void maybe_boot_start(void) {
     const char *env;
     int skip, menu;
     HANDLE t;
     if (g_boot_started) return;
     g_boot_started = 1;
+    if (boot_done_in_process()) return;
     g_boot_t0 = GetTickCount();
     skip = boot_ini_bool("skip_intro", 1);
     env = getenv("SS_SKIP_INTRO");
@@ -635,13 +690,15 @@ void maybe_boot_start(void) {
     if (skip) {
         g_intro_active = 1;
         say("[boot] skip_intro on: pad 0 taps A while the boot movies run");
+        InterlockedIncrement(&g_boot_threads);
         t = CreateThread(NULL, 0, boot_intro_watch, NULL, 0, NULL);
-        if (t) CloseHandle(t);
+        if (t) CloseHandle(t); else InterlockedDecrement(&g_boot_threads);
     }
     if (menu) {
         g_boot_menu_active = 1;
+        InterlockedIncrement(&g_boot_threads);
         t = CreateThread(NULL, 0, boot_menu_watch, NULL, 0, NULL);
-        if (t) CloseHandle(t);
+        if (t) CloseHandle(t); else InterlockedDecrement(&g_boot_threads);
     }
 }
 

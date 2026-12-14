@@ -173,9 +173,10 @@ replace a running injected copy. `build.cmd` also writes
 `splitsecpclive-overlay-dev.asi`. That file is the same development build
 for an ASI-loader install. It has no DirectInput exports. `build.cmd`
 writes `asi-loader-dinput8.dll` too. That file is the minimal local ASI
-loader. Copy it into the game folder as `dinput8.dll`. It loads the
-`.asi` files beside the exe. `build.cmd` also builds `eject.exe`. GitHub
-Actions builds pushes to `main`. Release-please keeps a release pull
+loader. Copy it into the game folder as `dinput8.dll`. It loads one
+`.asi` file beside the exe, the dev name first if both are present.
+`build.cmd` also builds `eject.exe`. GitHub Actions builds pushes to
+`main`. Release-please keeps a release pull
 request from the Conventional Commits. Merging that pull request
 publishes a release with the zip. The zip contains the ASI loader as
 `dinput8.dll` and the release `.asi` beside it. Players install the
@@ -247,9 +248,9 @@ free_cursor=1     outside races the mouse is a normal cursor (visible,
                   uncaptured and not centred by the game, which otherwise
                   locks it in menus too; inside races the game's own
                   capture applies)
-cursor_idle_ms=3000 hide that cursor over the game window after this long
+cursor_idle_ms=2000 hide that cursor over the game window after this long
                   still (0 = off; any move, or leaving the game, brings
-                  it back)
+                  it back; read once at launch)
 skip_intro=1      tap A on pad 0 to skip the boot movies (on by default;
                   stopped by your first own input, and after 60 s)
 boot_to_menu=1    pass the title screen's Press Start (on by default,

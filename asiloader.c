@@ -3,11 +3,14 @@
  *
  * Named dinput8.dll next to SplitSecond.exe, it forwards DirectInput
  * calls via proxy.c (linked in, exports from dinput8.def) and, on a
- * thread spawned from DllMain, LoadLibrarys every *.asi in the exe's
- * directory - the same job Ultimate ASI Loader does, but with plain
- * LoadLibrary and no loader tricks: that loader's dinput8 crashes
- * this SecuROM-protected exe deterministically (fault in the game's
- * own code), while a plain proxy in its place boots fine.
+ * thread spawned from DllMain, LoadLibrarys one *.asi from the exe's
+ * directory (the dev name first, then the release name, then any
+ * other .asi) - the same job Ultimate ASI Loader does, but with
+ * plain LoadLibrary and no loader tricks: that loader's dinput8
+ * crashes this SecuROM-protected exe deterministically (fault in
+ * the game's own code), while a plain proxy in its place boots
+ * fine. Loading two overlay copies in one launch is not allowed:
+ * the second forces a takeover unload during boot, which crashes.
  *
  * The point locally: the overlay then lives in the .asi, whose
  * loader refcount is 1 and which nothing reloads by name, so
@@ -27,26 +30,37 @@ void say(const char *fmt, ...) {
 }
 
 static DWORD WINAPI load_asis(LPVOID unused) {
+    static const char *const pref[] = {"splitsecpclive-overlay-dev.asi",
+                                       "splitsecpclive-overlay.asi"};
     char dir[MAX_PATH];
-    char pat[MAX_PATH];
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
+    char path[MAX_PATH];
+    int i;
     (void)unused;
     if (!GetModuleFileNameA(NULL, dir, sizeof dir)) return 0; /* the exe */
     {
         char *slash = strrchr(dir, '\\');
         if (slash) *slash = 0;
     }
-    _snprintf(pat, sizeof pat, "%s\\*.asi", dir);
-    h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    do {
-        char path[MAX_PATH];
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        _snprintf(path, sizeof path, "%s\\%s", dir, fd.cFileName);
-        LoadLibraryA(path);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
+    /* Exactly one overlay per launch: a second copy loaded here
+       forces a takeover unload during boot, which crashes. */
+    for (i = 0; i < 2; i++) {
+        _snprintf(path, sizeof path, "%s\\%s", dir, pref[i]);
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES && LoadLibraryA(path)) return 0;
+    }
+    {
+        char pat[MAX_PATH];
+        WIN32_FIND_DATAA fd;
+        HANDLE h;
+        _snprintf(pat, sizeof pat, "%s\\*.asi", dir);
+        h = FindFirstFileA(pat, &fd);
+        if (h == INVALID_HANDLE_VALUE) return 0;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            _snprintf(path, sizeof path, "%s\\%s", dir, fd.cFileName);
+            if (LoadLibraryA(path)) break;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
     return 0;
 }
 

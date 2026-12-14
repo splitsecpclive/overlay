@@ -51,5 +51,7 @@ void bind_unhook(void);
 void maybe_boot_start(void);
 void maybe_hook_xinput(void);
 void boot_unhook_xinput(void);
+void boot_quiesce(void);
+void focus_game_window(void); /* overlay.c; also used by boot.c at the menu */
 
 #endif
