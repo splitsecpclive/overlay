@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.0](https://github.com/splitsecpclive/overlay/compare/v0.6.0...v0.7.0) (2026-12-14)
+
+
+### Features
+
+* **overlay:** dev .asi build and minimal local ASI loader ([bf544cb](https://github.com/splitsecpclive/overlay/commit/bf544cb5cf9ed66629283160c82e0efa8da87bc7))
+
+
+### Bug Fixes
+
+* **overlay/dev:** F9 route switch polls the PPHighlight hexagon, no show-message hook ([9af1a2e](https://github.com/splitsecpclive/overlay/commit/9af1a2e532798678ee71c9a680a44a17ac9e237f))
+* **overlay/dev:** route-prompt hook off by default; it was the worker-pair trigger ([2206fdd](https://github.com/splitsecpclive/overlay/commit/2206fdd64214804632f81cf5fa98536e6b03a507))
+* **overlay:** cursor entry hide, quieter boot threads, one boot bypass ([820b8cc](https://github.com/splitsecpclive/overlay/commit/820b8cc69a9133f4f037c32612c7663150025dea))
+* **overlay:** lap gaps and tutorial laps, PowerBar by vtable, quieter log ([75b3f96](https://github.com/splitsecpclive/overlay/commit/75b3f9631f051fc8b41062994cff8c6727d370cc))
+* **overlay:** restore XInput, bind and title hooks on unload ([6202709](https://github.com/splitsecpclive/overlay/commit/620270911b9a794cdccfed60ae1748db4c7af4c3))
+
 ## [0.6.0](https://github.com/splitsecpclive/overlay/compare/v0.5.0...v0.6.0) (2026-12-13)
 
 
