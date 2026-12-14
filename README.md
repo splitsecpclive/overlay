@@ -182,14 +182,19 @@ publishes a release with the zip. The zip contains the ASI loader as
 `dinput8.dll` and the release `.asi` beside it. Players install the
 overlay the same way as the local development install.
 
-Only development builds (`overlay.dll`) have this. **F9** toggles auto
-route switch. The toggle has no HUD prompt. Route switch is an L2
-powerplay. While it is on, the overlay taps RShift. It taps only while
-the game's route-switch prompt is showing. The overlay hooks the HUD
-show-message call that puts that prompt up. This lets you bring on a
-route change on demand, for example on Downtown, and watch the map
-follow. The flipped sections appear in `overlay.log`. That log also
-records power level changes in every build
+Only development builds (`overlay.dll`) have this. **F9** toggles
+auto route switch. The toggle has no HUD prompt. Route switch is an L2
+powerplay. While it is on, the overlay taps RShift, but only while the
+route hexagon is actually up: it polls the game's PPHighlight HUD
+elements for a `ShowRouteChanger*` index (the tutorial's
+`PRESS RShift TO SWITCH ROUTES` text is only in the tutorial; the
+hexagon shows in normal races too). It taps once when the hexagon
+appears, then every 1.5 s while it stays up. No game code is patched
+for this, so the old `routehook = 1` setting is gone (that hook made
+the game spawn spinning worker threads a few minutes in). This lets
+you bring on a route change on demand, for example on Downtown, and
+watch the map follow. The flipped sections appear in `overlay.log`.
+That log also records power level changes in every build
 (`power level N (amount ...)`).
 
 For development, an `overlay-track.bin` next to the DLL replaces the game's

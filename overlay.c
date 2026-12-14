@@ -3420,69 +3420,77 @@ static void maybe_hook_autodrive(void) {
 }
 
 #ifdef OVERLAY_DEV
-/* Route-switch prompt signal (development builds only): the HUD message
-   switch's route-changer case (its jump table is at 0x56408C, index 0xB;
-   the case block at 0x562FCE builds TEXT_TRIGGER_ROUTE_SWITCHER) calls the
-   show-message function at 0x5619E0 and returns to 0x56302F. Hooking that
-   entry and matching the return address marks the exact moment the game
-   puts the switch-route prompt up - the UI signal the F9 auto route
-   switch below waits for before tapping L2 (RShift). Route switch is an
-   L2 powerplay; RCtrl (L1) would fire the wrong thing. */
-#define ROUTE_SHOW_MSG 0x005619E0u
-#define ROUTE_SHOW_RET 0x0056302Fu
-typedef void (__fastcall *RouteShowFn)(void *hud, void *unused, const char *text, int id,
-                                      int a3, int a4, float dur);
-static RouteShowFn g_route_orig;
-static volatile LONG g_route_prompt_tick; /* tick of the last route-switch prompt shown */
-static volatile LONG g_route_inflight;
-static BYTE g_route_saved[5];
-static int g_route_state;                 /* 0 untried, 1 hooked, -1 unavailable */
+/* Route-switch prompt signal (development builds only): the rotating-arrow
+   hexagon is a cHud2DPPHighlight element in the PowerPlayIcons Scaleform
+   movie. Each pooled instance stores the shown command index at +0x3C
+   (13 = none; Show at 0x55DFC0): 2..5 are the four ShowRouteChanger*
+   directions, and the route prompt's key at +0x24 stays -1 (car-targeted
+   icons such as ForwardFire carry the car index there instead). Checked
+   live 2026-12-14: at 15:22:42 the tutorial text entry (id 96, "PRESS
+   RShift TO SWITCH ROUTES *ROUTE_PP*") appeared in the same moment an
+   instance went 13->5 with +0x24=-1, and the manual switch fired while
+   it stayed up; the text is tutorial-only, the hexagon is not. Instances
+   are found once by scanning private COMMIT regions for their static
+   command-name pointers; no code is patched, so the show-message hook
+   that made SecuROM spawn worker pairs is gone. Route switch is an L2
+   powerplay; RCtrl (L1) would fire the wrong thing. */
+#define PP_NAME0 0xBCF260u       /* TriggerBluePulse, at instance+0x4C */
+#define PP_NAME1 0xBCF250u       /* TriggerRedPulse, +0x74 */
+#define PP_NAME_ROUTE_A 0xBCF1D8u /* ShowRouteChangerForwardLeft, +0x164 */
+#define PP_NAME_ROUTE_B 0xBCF17Cu /* ShowRouteChangerLeftForward, +0x1DC */
+static DWORD g_pp_inst[16];
+static int g_pp_count;
+static DWORD g_pp_scan_at;
 
-static void __fastcall route_hook_show(void *hud, void *unused, const char *text, int id,
-                                       int a3, int a4, float dur) {
-    (void)unused;
-    InterlockedIncrement(&g_route_inflight);
-    if ((DWORD)_ReturnAddress() == ROUTE_SHOW_RET)
-        InterlockedExchange(&g_route_prompt_tick, (LONG)GetTickCount());
-    g_route_orig(hud, NULL, text, id, a3, a4, dur);
-    InterlockedDecrement(&g_route_inflight);
+static void scan_pp_instances(void) {
+    MEMORY_BASIC_INFORMATION mbi;
+    BYTE *addr = NULL;
+    g_pp_count = 0;
+    while (g_pp_count < 16 &&
+           VirtualQueryEx(GetCurrentProcess(), addr, &mbi, sizeof mbi)) {
+        BYTE *base = (BYTE *)mbi.BaseAddress;
+        BYTE *end = base + mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+            !(mbi.Protect & PAGE_GUARD) && (mbi.Protect & 0xFF) != PAGE_NOACCESS) {
+            __try {
+                BYTE *p;
+                for (p = base; p + 4 <= end; p += 4) {
+                    BYTE *inst;
+                    if (*(DWORD *)p != PP_NAME0) continue;
+                    inst = p - 0x4C;
+                    if (inst < base || inst + 0x1E0 > end) continue;
+                    if (*(DWORD *)(inst + 0x74) == PP_NAME1 &&
+                        *(DWORD *)(inst + 0x164) == PP_NAME_ROUTE_A &&
+                        *(DWORD *)(inst + 0x1DC) == PP_NAME_ROUTE_B)
+                        g_pp_inst[g_pp_count++] = (DWORD)(UINT_PTR)inst;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        if (end <= addr) break;
+        addr = end;
+    }
+    say("dev: PPHighlight instances found: %d", g_pp_count);
 }
 
-static void maybe_hook_route_prompt(void) {
-    /* mov eax,[esp+4]; push esi - the show-message prologue we steal */
-    static const BYTE want[5] = {0x8B, 0x44, 0x24, 0x04, 0x56};
-    BYTE got[5] = {0};
-    BYTE *fn = (BYTE *)(UINT_PTR)ROUTE_SHOW_MSG;
-    if (g_route_state) return;
-    if (!peek(ROUTE_SHOW_MSG, got, 5) || memcmp(got, want, 5)) {
-        g_route_state = -1;
-        say("dev: show-message at %p starts %02x %02x %02x %02x %02x: route prompt hook unavailable",
-            fn, got[0], got[1], got[2], got[3], got[4]);
-        return;
+/* Route hexagon command index (2..5) shown for the player, or 0. */
+static int route_hexagon_idx(void) {
+    DWORD now = GetTickCount();
+    int i;
+    if (!g_pp_count && (LONG)(now - g_pp_scan_at) > 5000) {
+        g_pp_scan_at = now;
+        scan_pp_instances();
     }
-    BYTE *tramp = VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!tramp) {
-        g_route_state = -1;
-        say("dev: route prompt trampoline allocation failed");
-        return;
+    for (i = 0; i < g_pp_count; i++) {
+        DWORD inst = g_pp_inst[i], idx, key, name0;
+        BYTE active = 0;
+        if (!peek(inst + 0x4C, &name0, 4) || name0 != PP_NAME0) continue; /* stale */
+        if (!peek(inst + 0x3C, &idx, 4) || idx < 2 || idx > 5) continue;
+        if (!peek(inst + 0x24, &key, 4) || key != 0xFFFFFFFFu) continue;
+        if (!peek(inst + 0x1C, &active, 1) || !active) continue;
+        return (int)idx;
     }
-    memcpy(tramp, want, 5);
-    tramp[5] = 0xE9;
-    *(LONG *)(tramp + 6) = (LONG)(fn + 5 - (tramp + 10));
-    g_route_orig = (RouteShowFn)tramp;
-    DWORD old;
-    if (!VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &old)) {
-        g_route_state = -1;
-        say("dev: cannot patch the show-message function");
-        return;
-    }
-    memcpy(g_route_saved, fn, 5);
-    fn[0] = 0xE9;
-    *(LONG *)(fn + 1) = (LONG)((BYTE *)route_hook_show - (fn + 5));
-    VirtualProtect(fn, 5, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), fn, 5);
-    g_route_state = 1;
-    say("dev: hooked the HUD show-message at %p (route prompt signal for F9)", fn);
+    return 0;
 }
 #endif
 
@@ -3825,26 +3833,26 @@ void focus_game_window(void) {
 }
 
 /* Dev bisect switch: `hooks = 0` in overlay.ini skips every install-time
-   hook (bind, boot/XInput exports, the input selector, the route prompt,
-   the cursor hook) while leaving the Present/render path in place. Live
+   hook (bind, boot/XInput exports, the input selector, the cursor hook)
+   while leaving the Present/render path in place. Live
    2026-12-14: the current build makes the game's pool spawn spinning
    worker pairs in a Downtown race with auto-drive off, the car
    stationary, and the thread hook, crash filter and selector patch
    already ruled out one by one; the same race with no overlay at all
    stays clean. This splits the remaining surface. */
 /* Per-hook refinements of the same switch (bindhook/boothook/cursorhook
-   defaulting on, routehook defaulting OFF, each ANDed with `hooks`): bit
-   mask 1=bind, 2=boot+xinput, 4=route, 8=cursor. Live 2026-12-14 bisect
-   (Downtown race, one variable at a time): the route-prompt hook alone
-   makes the game's pool spawn a spinning worker pair every ~22 s,
-   first pair +465 s after load, until the world drops geometry and the
-   game hangs on exit; every other hook (and the whole overlay with the
-   route hook off, auto-drive included) stays clean. The route hook is
-   a dev-only diagnostic, so it is opt-in (`routehook = 1`) now; release
-   builds never had it. */
+   defaulting on, each ANDed with `hooks`): bit mask 1=bind, 2=boot+xinput,
+   8=cursor (4 was the route-prompt hook, now removed). Live 2026-12-14
+   bisect (Downtown race, one variable at a time): patching the HUD
+   show-message function alone made the game's pool spawn a spinning
+   worker pair every ~22 s, first pair +465 s after load, until the world
+   drops geometry and the game hangs on exit; every other hook (and the
+   whole overlay with the route hook off, auto-drive included) stayed
+   clean. F9 route switch now polls PPHighlight instances instead (see
+   route_hexagon_idx), so no route hook exists any more; release builds
+   never had it. */
 #define HOOK_BIND 1
 #define HOOK_BOOT 2
-#define HOOK_ROUTE 4
 #define HOOK_CURSOR 8
 static int hook_mask(void) {
     static int mask = -1;
@@ -3855,11 +3863,10 @@ static int hook_mask(void) {
         if (GetPrivateProfileIntA("overlay", "hooks", 1, path)) {
             if (GetPrivateProfileIntA("overlay", "bindhook", 1, path)) mask |= HOOK_BIND;
             if (GetPrivateProfileIntA("overlay", "boothook", 1, path)) mask |= HOOK_BOOT;
-            if (GetPrivateProfileIntA("overlay", "routehook", 0, path)) mask |= HOOK_ROUTE;
             if (GetPrivateProfileIntA("overlay", "cursorhook", 1, path)) mask |= HOOK_CURSOR;
         }
-        say("hooks: mask bind=%d boot=%d route=%d cursor=%d", !!(mask & HOOK_BIND),
-            !!(mask & HOOK_BOOT), !!(mask & HOOK_ROUTE), !!(mask & HOOK_CURSOR));
+        say("hooks: mask bind=%d boot=%d cursor=%d", !!(mask & HOOK_BIND),
+            !!(mask & HOOK_BOOT), !!(mask & HOOK_CURSOR));
     }
     return mask;
 }
@@ -3872,9 +3879,6 @@ static void overlay(IDirect3DDevice9 *d) {
         maybe_hook_xinput();
     }
     maybe_hook_autodrive();
-#ifdef OVERLAY_DEV
-    if (mask & HOOK_ROUTE) maybe_hook_route_prompt();
-#endif
     if (mask & HOOK_CURSOR) maybe_hook_cursor();
     paste_drive();
     { /* Log the game's own takeover edges (the hook latches its entry
@@ -3941,30 +3945,30 @@ static void overlay(IDirect3DDevice9 *d) {
         { /* Dev only, no HUD prompt (documented in the README's dev
              section): F9 toggles auto route switch. Route switch is an
              L2 powerplay, so this taps RShift only (RCtrl is L1 and
-             would fire the wrong powerplay) - and only while the game's
-             own route-switch prompt is showing: route_hook_show stamps
-             g_route_prompt_tick each time the HUD puts that prompt up
-             (its TEXT_TRIGGER_ROUTE_SWITCHER case). Pulses are
-             synthetic, so the game's device poll sees them - manual
-             driving directly, and under auto-drive through the button
-             merge in ad_hook_selector (RShift is sample +0xBC). The
-             game fires the switch when the prompt is up and the power
-             level is ready; the section flips it causes show in the log
-             via note_section. */
+             would fire the wrong powerplay) - and only while the route
+             hexagon is actually up: route_hexagon_idx polls the
+             PPHighlight instances for a ShowRouteChanger index with
+             key -1. Taps once on the rising edge, then every 1.5 s
+             while still up (a retry if the power level was not ready;
+             the spacing avoids toggling back after a successful
+             switch, which hides the hexagon about a second later).
+             Pulses are synthetic, so the game's device poll sees them -
+             manual driving directly, and under auto-drive through the
+             button merge in ad_hook_selector (RShift is sample +0xBC).
+             The game fires the switch when the prompt is up and the
+             power level is ready; the section flips it causes show in
+             the log via note_section. */
             static int route_auto;
-            static DWORD route_next, route_up_at, route_logged_at;
-            static LONG route_logged_tick;
+            static DWORD route_next, route_up_at;
+            static int route_was_up;
             DWORD now = GetTickCount();
-            LONG pt = g_route_prompt_tick;
-            if (pt && pt != route_logged_tick && (LONG)(now - route_logged_at) > 2000) {
-                route_logged_tick = pt;
-                route_logged_at = now;
-                say("dev: route-switch prompt shown");
+            int pp_idx = route_auto ? route_hexagon_idx() : 0;
+            int prompt_up = pp_idx != 0;
+            if (prompt_up && !route_was_up) {
+                say("dev: route-switch prompt shown (pp idx %d)", pp_idx);
+                route_next = now;
             }
-            /* The prompt counts as up for 4 s after it was shown (the
-               game re-shows it while you are in the trigger zone). */
-            int prompt_up = pt && (LONG)(now - (DWORD)pt) >= 0 &&
-                            (DWORD)(now - (DWORD)pt) < 4000;
+            route_was_up = prompt_up;
             if (key_pressed(VK_F9)) {
                 route_auto = !route_auto;
                 if (route_up_at) keybd_event(VK_RSHIFT, 0, KEYEVENTF_KEYUP, 0);
@@ -3977,7 +3981,7 @@ static void overlay(IDirect3DDevice9 *d) {
                     if ((LONG)(now - route_up_at) >= 0) {
                         keybd_event(VK_RSHIFT, 0, KEYEVENTF_KEYUP, 0);
                         route_up_at = 0;
-                        route_next = now + 700;
+                        route_next = now + 1320; /* next tap 1.5 s after the last keydown */
                     }
                 } else if (prompt_up && (LONG)(now - route_next) >= 0) {
                     keybd_event(VK_RSHIFT, 0, 0, 0);
@@ -4620,17 +4624,6 @@ static void unhook(void) {
         }
         g_ad_state = 0;
     }
-#ifdef OVERLAY_DEV
-    if (g_route_state == 1) {
-        BYTE *fn = (BYTE *)(UINT_PTR)ROUTE_SHOW_MSG;
-        if (VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &old)) {
-            memcpy(fn, g_route_saved, 5);
-            VirtualProtect(fn, 5, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), fn, 5);
-        }
-        g_route_state = 0;
-    }
-#endif
     if (g_chained && VirtualProtect(g_chained, 5, PAGE_EXECUTE_READWRITE, &old)) {
         InterlockedExchange((volatile LONG *)(g_chained + 1), g_chained_old);
         VirtualProtect(g_chained, 5, old, &old);
@@ -4761,11 +4754,7 @@ static void overlay_cleanup(void) {
     if (g_map_rt) say("map render target not released (no frame drawn): a Reset will fail");
     g_unloading = 1;
     unhook();
-    for (int i = 0; i < 400 && (g_inflight || g_ad_inflight || g_cursor_inflight
-#ifdef OVERLAY_DEV
-                                 || g_route_inflight
-#endif
-                                 ); i++) Sleep(5);
+    for (int i = 0; i < 400 && (g_inflight || g_ad_inflight || g_cursor_inflight); i++) Sleep(5);
     Sleep(50);
     /* the heap memory, which the game's process keeps otherwise */
     for (int i = 0; i < L_COUNT; i++) {
