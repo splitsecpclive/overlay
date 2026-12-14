@@ -53,6 +53,7 @@ void boot_unhook_xinput(void);
 void boot_quiesce(void);
 void maybe_hook_threads(void); /* threadhook.c: dev thread-creation log */
 void thread_unhook(void);
+void maybe_hook_crash_dump(void); /* threadhook.c: dev minidump on an unhandled exception */
 void focus_game_window(void); /* overlay.c; also used by boot.c at the menu */
 
 #endif

@@ -3217,7 +3217,6 @@ static int ad_merge_on(void) {
         char path[MAX_PATH];
         snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
         on = GetPrivateProfileIntA("overlay", "ad_merge", 1, path) != 0;
-        if (!on) say("auto-drive: ad_merge = 0, human buttons are not merged");
     }
     return on;
 }
@@ -3234,7 +3233,35 @@ static int ad_orig_on(void) {
         char path[MAX_PATH];
         snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
         on = GetPrivateProfileIntA("overlay", "ad_orig", 0, path) != 0;
-        if (on) say("auto-drive: ad_orig = 1, the game's selector picks the stream");
+    }
+    return on;
+}
+
+/* Dev bisect switches, same pattern:
+   `ad_setmode = 0` skips the per-tick call into the game's AI-mode setter
+   (the stream still switches by returning the AI stream ourselves);
+   `ad_link = 0` skips writing the frame sample into the AI stream.
+   Live 2026-12-14: the takeover makes the game's pool in the Stext
+   section spawn a worker pair every ~22 s; the workers spin on the gate
+   byte at 0x1E02668 waiting for a job slot (all ten slots read the
+   0x66666666 "empty" magic at +0x24). These tell which takeover action
+   starves that pool. */
+static int ad_setmode_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        on = GetPrivateProfileIntA("overlay", "ad_setmode", 1, path) != 0;
+    }
+    return on;
+}
+
+static int ad_link_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        on = GetPrivateProfileIntA("overlay", "ad_link", 1, path) != 0;
     }
     return on;
 }
@@ -3259,10 +3286,11 @@ static void *__fastcall ad_hook_selector(void *holder, void *unused, void *frame
         if (player && ad_user_driving() && !(flags & 0x10) && (flags & 0x06) &&
             !(flags & 0x08) && !(flags & 0x20)) {
             /* Locally controlled human: 0x42, or 0x44 from our last pass. */
-            ((AdSetModeFn)(void *)(UINT_PTR)AD_SET_AIMODE)((void *)(UINT_PTR)player, NULL);
+            if (ad_setmode_on())
+                ((AdSetModeFn)(void *)(UINT_PTR)AD_SET_AIMODE)((void *)(UINT_PTR)player, NULL);
             DWORD ai = word((DWORD)(UINT_PTR)holder + 0x0C); /* the AI stream */
             DWORD src = frame ? word((DWORD)(UINT_PTR)frame + 4) : 0;
-            if (ai && src) {
+            if (ai && src && ad_link_on()) {
                 __try {
                     *(DWORD *)(ai + 8) = src + 0x10;
                 } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -3334,6 +3362,22 @@ static void maybe_hook_autodrive(void) {
     BYTE got[6] = {0};
     BYTE *fn = (BYTE *)(UINT_PTR)AD_SELECTOR;
     if (g_ad_state) return;
+    say("auto-drive: switches ad_merge=%d ad_orig=%d ad_setmode=%d ad_link=%d", ad_merge_on(),
+        ad_orig_on(), ad_setmode_on(), ad_link_on());
+    /* Dev bisect switch: `ad_hook = 0` leaves the selector unpatched (the
+       hook function then never runs). Live 2026-12-14: the current build
+       makes the game's pool spawn spinning worker pairs in a Downtown
+       race even with auto-drive off and every takeover sub-action ruled
+       out; the same race with no overlay at all stays clean. */
+    {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        if (!GetPrivateProfileIntA("overlay", "ad_hook", 1, path)) {
+            g_ad_state = -1;
+            say("auto-drive: selector left unpatched (ad_hook=0)");
+            return;
+        }
+    }
     if (!peek(AD_SELECTOR, got, 6) || memcmp(got, want, 6)) {
         g_ad_state = -1;
         say("auto-drive: selector at %p starts %02x %02x %02x %02x %02x %02x: unavailable", fn,
@@ -3780,15 +3824,58 @@ void focus_game_window(void) {
     say("race start: game window brought to front");
 }
 
+/* Dev bisect switch: `hooks = 0` in overlay.ini skips every install-time
+   hook (bind, boot/XInput exports, the input selector, the route prompt,
+   the cursor hook) while leaving the Present/render path in place. Live
+   2026-12-14: the current build makes the game's pool spawn spinning
+   worker pairs in a Downtown race with auto-drive off, the car
+   stationary, and the thread hook, crash filter and selector patch
+   already ruled out one by one; the same race with no overlay at all
+   stays clean. This splits the remaining surface. */
+/* Per-hook refinements of the same switch (bindhook/boothook/cursorhook
+   defaulting on, routehook defaulting OFF, each ANDed with `hooks`): bit
+   mask 1=bind, 2=boot+xinput, 4=route, 8=cursor. Live 2026-12-14 bisect
+   (Downtown race, one variable at a time): the route-prompt hook alone
+   makes the game's pool spawn a spinning worker pair every ~22 s,
+   first pair +465 s after load, until the world drops geometry and the
+   game hangs on exit; every other hook (and the whole overlay with the
+   route hook off, auto-drive included) stays clean. The route hook is
+   a dev-only diagnostic, so it is opt-in (`routehook = 1`) now; release
+   builds never had it. */
+#define HOOK_BIND 1
+#define HOOK_BOOT 2
+#define HOOK_ROUTE 4
+#define HOOK_CURSOR 8
+static int hook_mask(void) {
+    static int mask = -1;
+    if (mask < 0) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        mask = 0;
+        if (GetPrivateProfileIntA("overlay", "hooks", 1, path)) {
+            if (GetPrivateProfileIntA("overlay", "bindhook", 1, path)) mask |= HOOK_BIND;
+            if (GetPrivateProfileIntA("overlay", "boothook", 1, path)) mask |= HOOK_BOOT;
+            if (GetPrivateProfileIntA("overlay", "routehook", 0, path)) mask |= HOOK_ROUTE;
+            if (GetPrivateProfileIntA("overlay", "cursorhook", 1, path)) mask |= HOOK_CURSOR;
+        }
+        say("hooks: mask bind=%d boot=%d route=%d cursor=%d", !!(mask & HOOK_BIND),
+            !!(mask & HOOK_BOOT), !!(mask & HOOK_ROUTE), !!(mask & HOOK_CURSOR));
+    }
+    return mask;
+}
+
 static void overlay(IDirect3DDevice9 *d) {
-    maybe_hook_bind();
-    maybe_boot_start();
-    maybe_hook_xinput();
+    int mask = hook_mask();
+    if (mask & HOOK_BIND) maybe_hook_bind();
+    if (mask & HOOK_BOOT) {
+        maybe_boot_start();
+        maybe_hook_xinput();
+    }
     maybe_hook_autodrive();
 #ifdef OVERLAY_DEV
-    maybe_hook_route_prompt();
+    if (mask & HOOK_ROUTE) maybe_hook_route_prompt();
 #endif
-    maybe_hook_cursor();
+    if (mask & HOOK_CURSOR) maybe_hook_cursor();
     paste_drive();
     { /* Log the game's own takeover edges (the hook latches its entry
          flags; see ad_hook_selector). */
@@ -4588,6 +4675,7 @@ static DWORD WINAPI install(LPVOID unused) {
     want_game_font();
     load_track();
     maybe_hook_threads(); /* dev: log who creates threads (thread-count creep) */
+    maybe_hook_crash_dump(); /* dev: minidump on an unhandled exception */
     HWND window = CreateWindowExA(0, "STATIC", "overlay", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL,
                                   NULL, NULL, NULL);
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
@@ -4656,8 +4744,10 @@ static void overlay_start(void) {
        pointer during its own start-up, and a hook installed afterwards
        never sees a call. Everything here only reads memory, patches the
        IAT and starts threads that peek and Sleep. */
-    maybe_boot_start();
-    maybe_hook_xinput();
+    if (hook_mask() & HOOK_BOOT) {
+        maybe_boot_start();
+        maybe_hook_xinput();
+    }
     HANDLE thread = CreateThread(NULL, 0, install, NULL, 0, NULL);
     if (thread) CloseHandle(thread);
 }
