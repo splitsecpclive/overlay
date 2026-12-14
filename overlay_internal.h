@@ -41,7 +41,6 @@ int race_active_now(void);
 int paste_in_progress(void);
 void paste_drive(void);
 void paste_clipboard(void);
-void ks_poll(void);
 
 /* bindhook.c */
 void maybe_hook_bind(void);
@@ -52,6 +51,8 @@ void maybe_boot_start(void);
 void maybe_hook_xinput(void);
 void boot_unhook_xinput(void);
 void boot_quiesce(void);
+void maybe_hook_threads(void); /* threadhook.c: dev thread-creation log */
+void thread_unhook(void);
 void focus_game_window(void); /* overlay.c; also used by boot.c at the menu */
 
 #endif

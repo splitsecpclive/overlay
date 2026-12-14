@@ -196,11 +196,29 @@ static int read_cars(Car *cars, int max) {
 
 /* Race progress, per game-logic index (the slot). */
 typedef struct {
-    int laps, total_laps;
+    int laps, total_laps, own_total; /* own_total: this slot's own +0x8C, raw */
     float distance, lap_length, time;
     float power; /* cPowerBarOutput +8: power amount, 0..100 (-1 unknown) */
     int power_level; /* amount in thirds: 0..3 (-1 unknown) */
 } Progress;
+
+/* cPowerBar's pointer inside cPlayerLogic moves between builds/players
+   (the notes' +0xD0 is a PlayerState in this one, the bar is at +0xE8):
+   find it by its vtable once per player record and remember the offset. */
+static int power_component_offset(DWORD player) {
+    static DWORD cached_player, cached_off;
+    int off;
+    if (player && player == cached_player && cached_off) return (int)cached_off;
+    for (off = 0x04; off <= 0x140; off += 4) {
+        DWORD p = word(player + off);
+        if (p && word(p) == 0x00BA8644u) {
+            cached_player = player;
+            cached_off = (DWORD)off;
+            return off;
+        }
+    }
+    return 0;
+}
 
 static int read_progress(Progress *out, int max) {
     if (word(RUN_STATE) != RUN_STATE_VTABLE) return 0;
@@ -225,7 +243,9 @@ static int read_progress(Progress *out, int max) {
         p->power = -1;
         p->power_level = -1;
         if (player) {
-            DWORD pb = word(player + 0xD0), pbo = pb && word(pb) == 0x00BA8644u ? word(pb + 0x2C) : 0;
+            int poff = power_component_offset(player);
+            DWORD pb = poff ? word(player + poff) : 0;
+            DWORD pbo = pb && word(pb) == 0x00BA8644u ? word(pb + 0x2C) : 0;
             float amt;
             if (pbo && word(pbo) == 0x00BA8680u && peek(pbo + 8, &amt, 4) && isfinite(amt) &&
                 amt >= -1.0f && amt <= 200.0f) {
@@ -238,6 +258,7 @@ static int read_progress(Progress *out, int max) {
             !peek(laps + 0x3C, &p->laps, 4) || !peek(laps + 0x8C, &p->total_laps, 4) ||
             !peek(laps + 0xBC, &p->time, 4))
             p->laps = -1;
+        p->own_total = p->total_laps;
     }
     /* The local player's own cLaps can hold 0xDEADBEEF for the lap count
        and garbage for the timer (seen online, 2026-12-07): take the race's
@@ -1706,59 +1727,6 @@ static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int ou
     }
 }
 
-/* Sentinel for the early tutorial: log every drone marker (or debug box)
-   drawn while the player is still on the first lap, with enough detail to
-   tell where it came from. One line per drone slot per race. */
-static int g_sentinel_lap = -1;
-static float g_sentinel_time;
-static BYTE g_sentinel_seen[16];
-
-static void sentinel_lap(int lap, float time) {
-    if (lap < 0) return;
-    if (lap != g_sentinel_lap) {
-        if (g_sentinel_lap == 0) {
-            int seen = 0;
-            for (int i = 0; i < 16; i++) seen += g_sentinel_seen[i] != 0;
-            say("sentinel: lap 1 ended; %d drone slot%s seen before it", seen, seen == 1 ? "" : "s");
-        }
-        if (lap == 0) {
-            memset(g_sentinel_seen, 0, sizeof g_sentinel_seen);
-            say("sentinel: watching lap 1 for drone cars");
-        }
-        g_sentinel_lap = lap;
-    }
-    g_sentinel_time = time;
-}
-
-static void sentinel_drone(const Car *c, const Car *you, const char *where, float sx, float sy) {
-    if (g_sentinel_lap != 0 || c == you || c->name[0]) return;
-    int slot = c->slot;
-    if (slot < 0 || slot >= 16 || g_sentinel_seen[slot]) return;
-    g_sentinel_seen[slot] = 1;
-    int node = -1;
-    float best = 0, node_y = c->pos[1];
-    for (int i = 0; i < g_track.n; i++) {
-        float dx = c->pos[0] - g_track.centre[i][0];
-        float dz = c->pos[2] - g_track.centre[i][2];
-        float d = dx * dx + dz * dz;
-        if (node < 0 || d < best) node = i, best = d, node_y = g_track.centre[i][1];
-    }
-    float px = c->pos[0] - you->pos[0], pz = c->pos[2] - you->pos[2];
-    if (node >= 0)
-        say("sentinel: drone slot %d visible on the %s before the end of lap 1: lap %d, %.2f s, "
-            "pos (%.1f %.1f %.1f), %.1f m from you, node %d y %.1f (diff %.1f), %.1f m xz, "
-            "state 0x%lx%s, %.0f mph, marker (%.0f %.0f)", slot, where, g_sentinel_lap + 1,
-            g_sentinel_time, c->pos[0], c->pos[1], c->pos[2], sqrtf(px * px + pz * pz), node,
-            node_y, node_y - c->pos[1], sqrtf(best), (unsigned long)c->state,
-            c->wrecked ? " wrecked" : "", c->mph, sx, sy);
-    else
-        say("sentinel: drone slot %d visible on the %s before the end of lap 1: lap %d, %.2f s, "
-            "pos (%.1f %.1f %.1f), %.1f m from you, no track nodes, state 0x%lx%s, %.0f mph, "
-            "marker (%.0f %.0f)", slot, where, g_sentinel_lap + 1, g_sentinel_time, c->pos[0],
-            c->pos[1], c->pos[2], sqrtf(px * px + pz * pz), (unsigned long)c->state,
-            c->wrecked ? " wrecked" : "", c->mph, sx, sy);
-}
-
 /* ---- Map: a zoomed-out chase view of the road around you --------------- */
 
 /* Map zoom is automatic, by speed: near at a standstill (60 m of road
@@ -1865,9 +1833,6 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
         to_screen(&v, o, s2);
         DWORD colour = car_colour(c);
         float r = 7 * ui;
-        if (!c->name[0] && s2[0] + r >= g_map_rect.left && s2[0] - r <= g_map_rect.right &&
-            s2[1] + r >= g_map_rect.top && s2[1] - r <= g_map_rect.bottom)
-            sentinel_drone(c, you, "map", s2[0], s2[1]);
         car_marker(L_MAP, s2[0], s2[1], r, 1.5f * ui, c, c->slot);
         if (g_debug && c->name[0]) label(s2[0], s2[1] - r - 20 * ui, ui, colour, c->name);
     }
@@ -1948,9 +1913,6 @@ static void draw_world(const View *pv, float ui, const Car *cars, int count, con
         to_screen(&v, o, s);
         DWORD colour = car_colour(c);
         float r = 6 * ui;
-        if (!c->name[0] && s[0] >= g_label_bounds.left && s[0] <= g_label_bounds.right &&
-            s[1] >= g_label_bounds.top && s[1] <= g_label_bounds.bottom)
-            sentinel_drone(c, you, "debug view", s[0], s[1]);
         if (c->has_box) {
             world_box(&v, c, 4 * ui, C_EDGE, C_EDGE);
             world_box(&v, c, 2 * ui, colour, COL(34, 197, 94, 255));
@@ -2010,7 +1972,11 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
     float total[16];
     for (int i = 0; i < n; i++) {
         if (progress[i].laps < 0 || progress[i].lap_length <= 0) continue;
-        total[i] = progress[i].laps * progress[i].lap_length + progress[i].distance;
+        /* cTrackLogicOutput's distance is already cumulative over the race
+           (live 2026-12-14: lap 20, distance 29187, lap_length 1459.28;
+           the lap-progress bar below reads it with fmod). Adding the laps
+           again doubled every total, so a lead grew by 2 laps per crossing. */
+        total[i] = progress[i].distance;
         order[m++] = i;
     }
     /* Even with no progress yet, the header shows its resting values
@@ -2038,8 +2004,17 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
     {
         int have = mine && mine->laps >= 0;
         int lap = have ? mine->laps + 1 : 1;
-        int laps_total = have && mine->total_laps > 0 ? mine->total_laps : total_laps;
-        if (laps_total > 0 && lap > laps_total) lap = laps_total;
+        int laps_total = 0;
+        /* A sane own total is the lap limit. Only when the slot has none
+           at all (0) fall back to the race's, for the sentinel slots.
+           A garbage own total (the tutorial reads 2048) must not use the
+           race fallback: that is a drone's 1, and clamping to it froze
+           the display at LAP 1 while laps kept counting. */
+        if (have) {
+            if (mine->own_total > 0 && mine->own_total < 100) laps_total = mine->own_total;
+            else if (mine->own_total <= 0 && total_laps > 0 && total_laps < 100) laps_total = total_laps;
+            if (laps_total > 0 && lap > laps_total) lap = laps_total;
+        }
         /* Like the game's own place and lap HUD: white words, red number. */
         float after = text(x, y, 40 * ui, C_WHITE, "LAP ");
         snprintf(buf, sizeof buf, "%d", lap);
@@ -2423,8 +2398,15 @@ static int race_finished(const Car *you) {
     if (!you) return 0;
     Progress progress[16];
     int n = read_progress(progress, 16);
-    int total = you->slot < n ? progress[you->slot].total_laps : 0;
-    return total > 0 && progress[you->slot].laps >= total;
+    int total, laps;
+    if (you->slot < 0 || you->slot >= n) return 0;
+    total = progress[you->slot].own_total;
+    laps = progress[you->slot].laps;
+    /* Your own total only, never the race-wide fallback: the tutorial
+       has no lap limit (the drones' total reads 1, your own reads
+       garbage), and borrowing that 1 ended the HUD at the first
+       crossing. A real race's own total is a sane 1..99. */
+    return total > 0 && total < 100 && laps > 0 && laps >= total;
 }
 
 static int race_running(const Car *you) {
@@ -2482,7 +2464,6 @@ static void hud_fade(int hidden, int started) {
    camera far from your car. Logged with its distance, to tune. */
 static int camera_away(const Car *you, const float (*cam)[4], int has_camera) {
     static int away;
-    static float logged_max;
     if (!you || !has_camera) return 0;
     float dc = sqrtf((cam[0][0] - you->pos[0]) * (cam[0][0] - you->pos[0]) +
                      (cam[0][1] - you->pos[1]) * (cam[0][1] - you->pos[1]) +
@@ -2490,19 +2471,15 @@ static int camera_away(const Car *you, const float (*cam)[4], int has_camera) {
     int now_away = away ? dc > CAMERA_AWAY * 0.8f : dc > CAMERA_AWAY;
     if (now_away != away) say("camera %.1f m from your car: %s", dc, now_away ? "a replay?" : "back on you");
     away = now_away;
-    if (!away && dc > logged_max + 1) { /* the farthest a normal view has been, for tuning */
-        logged_max = dc;
-        if (dc > 8) say("camera up to %.1f m from your car", dc);
-    }
     return now_away;
 }
 
 /* Clock/join probe for combined-lobby debugging (2026-12-13: the guest's
    clock jumped back 13 s as a stand-in joined at the grid, then crashed).
    While a race is live, sample every 500 ms: log slot joins/leaves by
-   vehicle identity, the local race time, and any slot whose race time
-   moves by more than the sample interval allows. */
-static void probe_log(const Car *cars, int count, const Car *you, int live) {
+   vehicle identity, and any slot whose race time moves by more than the
+   sample interval allows. Quiet while nothing changes: no heartbeat. */
+static void probe_log(const Car *cars, int count, int live) {
     static ULONGLONG last;
     static float prev_time[16];
     static int prev_valid[16], present[16];
@@ -2542,8 +2519,6 @@ static void probe_log(const Car *cars, int count, const Car *you, int live) {
         }
     Progress pr[16];
     int n = read_progress(pr, 16);
-    float mine = (you && you->slot >= 0 && you->slot < n) ? pr[you->slot].time : 0.0f;
-    say("probe: cars=%d slots=%d race_t=%.3f", count, n, (double)mine);
     for (int i = 0; i < n; i++) {
         float t = pr[i].time;
         if (!isfinite(t) || t < 0) {
@@ -2636,15 +2611,7 @@ static void build(float W, float H) {
             if (cars[i].player && !cars[i].local) remote = 1;
         InterlockedExchange(&g_ad_online_remote, remote);
     }
-    { /* Sentinel: arm on lap 1, report any drone marker before its end. */
-        Progress progress[16];
-        int n = read_progress(progress, 16);
-        if (you && you->slot < n && progress[you->slot].laps >= 0)
-            sentinel_lap(progress[you->slot].laps, progress[you->slot].time);
-        else
-            sentinel_lap(-1, 0);
-    }
-    probe_log(cars, count, you, live);
+    probe_log(cars, count, live);
     /* Your car's state words as they change, to learn what a wreck that the
        overlay misses (a survival bomb, say) looks like. */
     {
@@ -3232,11 +3199,45 @@ typedef void (__fastcall *AdSetModeFn)(void *player, void *unused);
 typedef void (__fastcall *AdHumanPollFn)(void *stream, void *unused, int dt_bits, void *out);
 static AdSelectorFn g_ad_orig;
 static BYTE g_ad_saved[6];
-static volatile LONG g_ad_inflight, g_ad_count;
+static volatile LONG g_ad_inflight;
 static int g_ad_state; /* 0 untried, 1 hooked, -1 unavailable */
 static int g_ad_human_ok; /* the human poll's prologue matched (validated on hook) */
 static BYTE g_ad_human_sample[0xC0]; /* scratch for one human poll (the hook runs on the tick thread) */
 static LONG g_ad_last_btn_mask;
+
+/* Dev bisect switch: `ad_merge = 0` in overlay.ini leaves the human-button
+   merge out of the takeover (the piece that runs the game's own device
+   poll on every tick). Live 2026-12-14: with the takeover on, the game's
+   job system creates a worker pair every ~22 s and never reclaims it,
+   ~1.5 cores of spin each, until the game deadlocks; this tells whether
+   the poll is the part that starts the workers. */
+static int ad_merge_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        on = GetPrivateProfileIntA("overlay", "ad_merge", 1, path) != 0;
+        if (!on) say("auto-drive: ad_merge = 0, human buttons are not merged");
+    }
+    return on;
+}
+
+/* Dev bisect switch: `ad_orig = 1` in overlay.ini asks the game's own
+   selector for the stream after the takeover has set the mode, instead of
+   returning the AI stream ourselves. While auto-driving we bypass that
+   function for your slot entirely, so whatever it sets up for an AI-driven
+   car never runs; live 2026-12-14 the game then creates a worker pair every
+   ~22 s that it never reclaims (and the world starts dropping geometry). */
+static int ad_orig_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        on = GetPrivateProfileIntA("overlay", "ad_orig", 0, path) != 0;
+        if (on) say("auto-drive: ad_orig = 1, the game's selector picks the stream");
+    }
+    return on;
+}
 
 static void *__fastcall ad_hook_selector(void *holder, void *unused, void *frame) {
     (void)unused;
@@ -3276,7 +3277,7 @@ static void *__fastcall ad_hook_selector(void *holder, void *unused, void *frame
                the dwords the human poll writes as 0/1 buttons
                (+0x1C..+0x48, +0xA8..+0xB4) plus the byte at +0xBC
                (the global-derived +0xB8 is left alone). */
-            if (g_ad_human_ok && ai && src) {
+            if (g_ad_human_ok && ad_merge_on() && ai && src) {
                 DWORD human = word((DWORD)(UINT_PTR)holder + 0x08);
                 DWORD sample = src + 0x10;
                 if (human) {
@@ -3312,38 +3313,15 @@ static void *__fastcall ad_hook_selector(void *holder, void *unused, void *frame
                                     "(bits: +1C +20 +30 +38 +3C +40 +44 +48 +A8 +AC +B0 +B4 +BC)",
                                     (unsigned long)mask);
                         }
-                        /* Diagnostic: a fire button bound to an axis field
-                           instead of a button would show up here. */
-                        {
-                            static DWORD last_axis_log;
-                            float a0 = *(float *)(g_ad_human_sample + 0x00), a4 = *(float *)(g_ad_human_sample + 0x04),
-                                  a8 = *(float *)(g_ad_human_sample + 0x08), a14 = *(float *)(g_ad_human_sample + 0x14),
-                                  a18 = *(float *)(g_ad_human_sample + 0x18);
-                            if ((a0 > 0.001f || a0 < -0.001f || a4 > 0.001f || a4 < -0.001f ||
-                                 a8 > 0.001f || a8 < -0.001f || a14 > 0.001f || a14 < -0.001f ||
-                                 a18 > 0.001f || a18 < -0.001f) &&
-                                GetTickCount() - last_axis_log > 1000) {
-                                last_axis_log = GetTickCount();
-                                say("auto-drive: human axis fields +0 %+.2f +4 %+.2f +8 %+.2f +14 %+.2f +18 %+.2f",
-                                    a0, a4, a8, a14, a18);
-                            }
-                        }
                     }
                 }
             }
             ret = ai ? (void *)(UINT_PTR)ai : NULL;
-            if (ret) {
-                LONG n = InterlockedIncrement(&g_ad_count);
-                if (n <= 3 || n % 1800 == 0) {
-                    float s[9] = {0};
-                    if (src) peek(src + 0x10, s, sizeof s);
-                    say("auto-drive: player %p flags 0x%02x, frame+4 %p, sample "
-                        "%+.2f %+.2f %+.2f %+.2f %+.2f",
-                        (void *)(UINT_PTR)player, flags, (void *)(UINT_PTR)src, s[1], s[2],
-                        s[3], s[5], s[6]);
-                }
-            }
         }
+    }
+    if (ret && ad_orig_on()) {
+        void *orig = g_ad_orig(holder, NULL, frame);
+        if (orig) ret = orig;
     }
     if (!ret) ret = g_ad_orig(holder, NULL, frame);
     InterlockedDecrement(&g_ad_inflight);
@@ -3768,6 +3746,18 @@ static void cursor_idle_drive(int racing) {
     }
 }
 
+/* Focus edges, logged from the frame loop: an alt-tab in and out is the
+   one thing the cursor logic and (suspected) the game's job system react
+   to, and it leaves no other trace in the log. */
+static void focus_log(void) {
+    static int was = -1;
+    int now = game_has_focus();
+    if (now != was) {
+        say(now ? "focus: the game window gained focus" : "focus: the game window lost focus");
+        was = now;
+    }
+}
+
 /* Bring the game to the front: reserved for a race starting, when its
    input capture resumes. A background process's SetForegroundWindow is
    refused, hence the attach to the foreground thread's input queue. */
@@ -3800,7 +3790,6 @@ static void overlay(IDirect3DDevice9 *d) {
 #endif
     maybe_hook_cursor();
     paste_drive();
-    ks_poll();
     { /* Log the game's own takeover edges (the hook latches its entry
          flags; see ad_hook_selector). */
         static int game_was;
@@ -3831,6 +3820,7 @@ static void overlay(IDirect3DDevice9 *d) {
         if (race_now && !race_was_active) focus_game_window();
         race_was_active = race_now;
         cursor_idle_drive(race_now);
+        focus_log();
     }
     if (game_has_focus()) {
         if (key_pressed(VK_F8)) g_visible = !g_visible;
@@ -4532,6 +4522,7 @@ static void unhook(void) {
     }
     boot_unhook_xinput();
     bind_unhook();
+    thread_unhook();
     ui_uninstall();
     if (g_ad_state == 1) {
         BYTE *fn = (BYTE *)(UINT_PTR)AD_SELECTOR;
@@ -4596,6 +4587,7 @@ static DWORD WINAPI install(LPVOID unused) {
     load_font();
     want_game_font();
     load_track();
+    maybe_hook_threads(); /* dev: log who creates threads (thread-count creep) */
     HWND window = CreateWindowExA(0, "STATIC", "overlay", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL,
                                   NULL, NULL, NULL);
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
