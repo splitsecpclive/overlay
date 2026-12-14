@@ -32,6 +32,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <tlhelp32.h>
 #include <d3d9.h>
 #include <math.h>
 #include <stdarg.h>
@@ -360,6 +361,234 @@ static float g_hud_alpha = 1.0f;
 static LONG g_frames;             /* frames presented so far */
 static IDirect3DTexture9 *g_movie_tex; /* the car-side HUD movie's texture */
 static int g_game_hud_frame = -1; /* the last frame the game drew its HUD quad */
+
+/* Rendering performance (F10 DEBUG, top-right graph): per Present, the
+   frame interval and our own draw_overlay submission time in the frame
+   that just ended, so the overlay's share of the frame is visible at a
+   glance. draw_overlay times itself into perf_ovl_from(); hook_present
+   pushes one sample per frame. */
+#define PERF_N 240
+static float g_perf_frame[PERF_N], g_perf_ovl[PERF_N];
+static int g_perf_n, g_perf_head; /* oldest sample at (head - n) mod N */
+static LARGE_INTEGER g_perf_freq;
+static int g_perf_freq_ok = -1;
+static float g_perf_ovl_sum;
+static int g_perf_ovl_calls;
+static int perf_freq(void) {
+    if (g_perf_freq_ok < 0) g_perf_freq_ok = QueryPerformanceFrequency(&g_perf_freq) ? 1 : 0;
+    return g_perf_freq_ok;
+}
+static float perf_delta_ms(const LARGE_INTEGER *a, const LARGE_INTEGER *b) {
+    return perf_freq() ? (float)(b->QuadPart - a->QuadPart) * 1000.0f / (float)g_perf_freq.QuadPart : 0.0f;
+}
+static void perf_ovl_from(const LARGE_INTEGER *t0) {
+    LARGE_INTEGER t1;
+    QueryPerformanceCounter(&t1);
+    g_perf_ovl_sum += perf_delta_ms(t0, &t1);
+    g_perf_ovl_calls++;
+}
+/* Thread census for the debug panel: this process's threads grouped
+   by start address (module+RVA, the game's worker threads included),
+   with the thread description where the creator set one. A group
+   growing frame over frame is the worker-pair degradation signature
+   (starts at game+0x1253dc0 / +0x12525e0) made visible. */
+#define PERF_MAXTHREADS 512
+#define PERF_MAXTGROUPS 24
+typedef struct {
+    char label[48];
+    char name[32];
+    int count;
+    int delta;     /* growth since the previous snapshot (0 = none) */
+    int bad;       /* known worker signature, or growing */
+    float cpu_pct; /* share of one core, smoothed since last snapshot */
+} PerfThreadGroup;
+static PerfThreadGroup g_perf_tgroups[PERF_MAXTGROUPS];
+static int g_perf_tgroup_n, g_perf_thread_total;
+static DWORD g_perf_thread_tick;
+typedef HRESULT(WINAPI *GetThreadDescriptionFn)(HANDLE, PWSTR *);
+/* Per-thread start addresses via NtQueryInformationThread class 9
+   (ThreadQuerySetWin32StartAddress): the modern SDK's THREADENTRY32
+   has no start field. Thread ids come from a Toolhelp snapshot. */
+static int perf_thread_list(DWORD *starts, DWORD *tids, ULONGLONG *cpus, int max) {
+    typedef LONG(NTAPI *NtQueryInformationThreadFn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static NtQueryInformationThreadFn qit;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        HMODULE nt = GetModuleHandleA("ntdll");
+        if (nt) qit = (NtQueryInformationThreadFn)(void *)GetProcAddress(nt, "NtQueryInformationThread");
+    }
+    if (!qit) return -1;
+    int n = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    THREADENTRY32 te;
+    te.dwSize = sizeof te;
+    DWORD pid = GetCurrentProcessId();
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID == pid && n < max) {
+                DWORD start = 0;
+                ULONGLONG cpu = 0;
+                HANDLE th = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+                if (th) {
+                    ULONG ret = 0;
+                    if (qit(th, 9, &start, sizeof start, &ret) != 0) start = 0;
+                    FILETIME ct, et, kt, ut;
+                    if (GetThreadTimes(th, &ct, &et, &kt, &ut))
+                        cpu = ((ULONGLONG)kt.dwHighDateTime << 32 | kt.dwLowDateTime) +
+                              ((ULONGLONG)ut.dwHighDateTime << 32 | ut.dwLowDateTime);
+                    CloseHandle(th);
+                }
+                starts[n] = start;
+                cpus[n] = cpu;
+                tids[n] = te.th32ThreadID;
+                n++;
+            }
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    return n ? n : -1;
+}
+static void perf_snapshot_threads(void) {
+    DWORD now = GetTickCount();
+    if (now - g_perf_thread_tick < 500) return;
+    g_perf_thread_tick = now;
+    static DWORD starts[PERF_MAXTHREADS], tids[PERF_MAXTHREADS];
+    static ULONGLONG cpus[PERF_MAXTHREADS];
+    int n = perf_thread_list(starts, tids, cpus, PERF_MAXTHREADS);
+    if (n < 0) {
+        g_perf_tgroup_n = 0;
+        g_perf_thread_total = 0;
+        return;
+    }
+    g_perf_thread_total = n;
+    static DWORD gstarts[PERF_MAXTGROUPS];
+    static DWORD first_tid[PERF_MAXTGROUPS];
+    static ULONGLONG gcpu[PERF_MAXTGROUPS];
+    int gn = 0;
+    for (int i = 0; i < n; i++) {
+        int g;
+        for (g = 0; g < gn; g++)
+            if (gstarts[g] == starts[i]) break;
+        if (g == gn && gn < PERF_MAXTGROUPS) {
+            gstarts[gn] = starts[i];
+            first_tid[gn] = tids[i];
+            g_perf_tgroups[gn].count = 0;
+            gcpu[gn] = 0;
+            gn++;
+        }
+        if (g < PERF_MAXTGROUPS) {
+            g_perf_tgroups[g].count++;
+            gcpu[g] += cpus[i];
+        }
+    }
+    g_perf_tgroup_n = gn;
+    static GetThreadDescriptionFn get_desc;
+    static int get_desc_tried;
+    if (!get_desc_tried) {
+        get_desc_tried = 1;
+        HMODULE k = GetModuleHandleA("kernel32");
+        if (k) get_desc = (GetThreadDescriptionFn)(void *)GetProcAddress(k, "GetThreadDescription");
+    }
+    for (int g = 0; g < gn; g++) {
+        HMODULE hm = NULL;
+        char mod[MAX_PATH] = "";
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCWSTR)(UINT_PTR)gstarts[g], &hm) && hm)
+            GetModuleFileNameA(hm, mod, sizeof mod);
+        const char *base = strrchr(mod, '\\');
+        base = base ? base + 1 : mod;
+        if (hm)
+            _snprintf(g_perf_tgroups[g].label, sizeof g_perf_tgroups[g].label, "%s+0x%lx", base,
+                      (unsigned long)(gstarts[g] - (DWORD)(UINT_PTR)hm));
+        else
+            _snprintf(g_perf_tgroups[g].label, sizeof g_perf_tgroups[g].label, "0x%lx", (unsigned long)gstarts[g]);
+        g_perf_tgroups[g].name[0] = 0;
+        if (get_desc) {
+            HANDLE th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, first_tid[g]);
+            if (th) {
+                PWSTR desc = NULL;
+                if (SUCCEEDED(get_desc(th, &desc)) && desc) {
+                    WideCharToMultiByte(CP_ACP, 0, desc, -1, g_perf_tgroups[g].name,
+                                        (int)sizeof g_perf_tgroups[g].name - 1, NULL, NULL);
+                    static void(WINAPI *free_desc)(LPVOID);
+                    static int free_tried;
+                    if (!free_tried) {
+                        free_tried = 1;
+                        HMODULE ole = GetModuleHandleA("ole32");
+                        if (ole) free_desc = (void(WINAPI *)(LPVOID))GetProcAddress(ole, "CoTaskMemFree");
+                    }
+                    if (free_desc) free_desc(desc);
+                }
+                CloseHandle(th);
+            }
+        }
+        g_perf_tgroups[g].name[sizeof g_perf_tgroups[g].name - 1] = 0;
+        g_perf_tgroups[g].label[sizeof g_perf_tgroups[g].label - 1] = 0;
+    }
+    { /* Bad/growing marking and CPU share: prev counts/times are kept
+         by label across snapshots. A group goes red when it is a known
+         worker start or its count rose; cpu_pct is the group's share
+         of one core since the last snapshot, smoothed. */
+        static char prev_labels[PERF_MAXTGROUPS][48];
+        static int prev_counts[PERF_MAXTGROUPS], prev_n;
+        static ULONGLONG prev_cpu[PERF_MAXTGROUPS];
+        static float prev_pct[PERF_MAXTGROUPS];
+        static DWORD prev_tick;
+        float wall = prev_n && now > prev_tick ? (float)(now - prev_tick) / 1000.0f : 0.0f;
+        for (int g = 0; g < gn; g++) {
+            int p = -1;
+            for (int q = 0; q < prev_n; q++)
+                if (!strcmp(prev_labels[q], g_perf_tgroups[g].label)) p = q;
+            int prev = p >= 0 ? prev_counts[p] : 0;
+            g_perf_tgroups[g].delta = g_perf_tgroups[g].count - prev;
+            float raw = 0.0f;
+            if (p >= 0 && wall > 0.0f && gcpu[g] >= prev_cpu[p])
+                raw = (float)(gcpu[g] - prev_cpu[p]) / 1.0e7f / wall * 100.0f;
+            if (raw > 400.0f) raw = 400.0f;
+            g_perf_tgroups[g].cpu_pct = p >= 0 ? 0.65f * prev_pct[p] + 0.35f * raw : raw;
+            g_perf_tgroups[g].bad = g_perf_tgroups[g].delta > 0 ||
+                                     strstr(g_perf_tgroups[g].label, "1253dc0") ||
+                                     strstr(g_perf_tgroups[g].label, "12525e0");
+        }
+        prev_n = gn;
+        prev_tick = now;
+        for (int g = 0; g < gn; g++) {
+            strncpy(prev_labels[g], g_perf_tgroups[g].label, sizeof prev_labels[g] - 1);
+            prev_labels[g][sizeof prev_labels[g] - 1] = 0;
+            prev_counts[g] = g_perf_tgroups[g].count;
+            prev_cpu[g] = gcpu[g];
+            prev_pct[g] = g_perf_tgroups[g].cpu_pct;
+        }
+    }
+    /* Worker-signature groups first (they must never hide below the
+       line cap), then most threads first. */
+    for (int i = 0; i < gn; i++)
+        for (int j = i + 1; j < gn; j++) {
+            int wi = strstr(g_perf_tgroups[i].label, "1253dc0") || strstr(g_perf_tgroups[i].label, "12525e0");
+            int wj = strstr(g_perf_tgroups[j].label, "1253dc0") || strstr(g_perf_tgroups[j].label, "12525e0");
+            if ((wj && !wi) || (wj == wi && g_perf_tgroups[j].count > g_perf_tgroups[i].count)) {
+                PerfThreadGroup tmp = g_perf_tgroups[i];
+                g_perf_tgroups[i] = g_perf_tgroups[j];
+                g_perf_tgroups[j] = tmp;
+            }
+        }
+}
+
+static void perf_avgs(float *frame, float *ovl, float *frame_max) {
+    float sf = 0, so = 0, mx = 0;
+    for (int i = 0; i < g_perf_n; i++) {
+        float f = g_perf_frame[i], o = g_perf_ovl[i];
+        if (f > 250.0f) f = 250.0f; /* a load hitch must not swamp the averages */
+        sf += f;
+        so += o;
+        if (f > mx) mx = f;
+    }
+    *frame = g_perf_n ? sf / g_perf_n : 0;
+    *ovl = g_perf_n ? so / g_perf_n : 0;
+    *frame_max = mx;
+}
 
 
 /* ---- Batched drawing ----------------------------------------------------- */
@@ -1553,12 +1782,16 @@ static int g_mph;
 /* Auto-drive (F11; kept in overlay.ini as autodrive = 1): the game's own AI
    drives the local human slot. See "Auto-drive" before overlay() below. */
 static volatile LONG g_autodrive;
-/* Transient banner for auto-drive changes, drawn over the gauge in the
-   game's banner style. (The native banner is Hud::cMessageElement - see
-   game-internals.md - but driving it from here is future work.) */
+/* Transient banner for auto-drive changes. Toggle on/off notices go
+   through the game's own banner (Hud::cMessageElement entries, the
+   place/powerplay messages) when the HUD chain checks out - see
+   ad_notice_native below; the custom draw here is the fallback and
+   still carries the locked/unavailable warnings. */
 static DWORD g_ad_notice_until;
 static char g_ad_notice[48];
 static DWORD g_ad_anim_t0; /* tick the map ring last started sweeping in */
+static DWORD g_ad_ring_off_t0; /* tick the ring started sweeping back out (0 = none) */
+static DWORD g_ad_ring_col;    /* ring colour while reversing (what it was when it dropped) */
 static int g_ad_was_showing, g_ad_was_ai;
 static volatile LONG g_ad_your_player; /* your player record, published by build() */
 static volatile LONG g_ad_game_driving; /* the selector hook's last entry flags for
@@ -1570,6 +1803,69 @@ static void ad_notice(const char *text_) {
     strncpy(g_ad_notice, text_, sizeof g_ad_notice - 1);
     g_ad_notice[sizeof g_ad_notice - 1] = 0;
     g_ad_notice_until = GetTickCount() + 2600;
+}
+
+/* Dispatch a toggle notice through the game's own HUD banner: call
+   show-message (0x5619E0, __fastcall, HUD object in ecx) directly -
+   calling it is not patching it, so nothing here can trip the pool
+   reaction the old route hook did (checked live 2026-12-14: calling it
+   repeatedly sprouts no worker pairs, gate stays 257). The HUD object
+   is the dispatcher's field at +0x28C, and the dispatcher is the
+   singleton at [0xD7491C] (its ctor stores it there at 0x55B4AC).
+   Entry id 200 is ours (the game's message ids are < 160); a3/a4 are
+   0. Checked live 2026-12-14: chain reads HUD count 16 with entries
+   in place during a race. Falls back to the custom banner off-races
+   or if the chain / show-message prologue does not check out.
+
+   The danger variant (0x561DB0) is the game's own preempting notice:
+   it clears every queued entry (set-id 0 through the size at +0x10),
+   sets the object's +0x2C/+0x2E bytes, then delegates to 0x5619E0.
+   The game uses it for TEXT_DANGER, TEXT_ELIMINATED and the critical
+   helicopter damage. Steering back in is the one abrupt, must-not-miss
+   change, so it reuses that variant; deliberate F11 toggles stay on
+   the plain queue. */
+typedef void (__fastcall *AdShowMsgFn)(void *hud, void *unused, const char *text, int id,
+                                      int a3, int a4, float dur);
+/* kind1: the dispatcher's second message object at +0x290 (2 big
+   entries; the +0x28C object has 16). Measured live in an elimination
+   (2026-12-14): the danger banner is kind0 + danger fn + a3=0 + a4=2
+   (ids 86/87/90 all a4=2); a4=0 on the same path renders plain cyan. */
+static int ad_notice_native2(const char *text_, int kind1, int danger, int a3, int a4, int id) {
+    static const BYTE want[5] = {0x8B, 0x44, 0x24, 0x04, 0x56}; /* mov eax,[esp+4]; push esi */
+    static const BYTE want_danger[4] = {0x56, 0x57, 0x8B, 0xF1}; /* push esi; push edi; mov esi,ecx */
+    BYTE got[5] = {0};
+    DWORD disp = 0, hud = 0, arr = 0, count = 0, size = 0;
+    DWORD slots = kind1 ? 2 : 16;
+    DWORD fn = danger ? 0x561DB0u : 0x5619E0u;
+    if (!race_active_now() || !peek(0xD7491C, &disp, 4) || !disp ||
+        !peek(disp + (kind1 ? 0x290 : 0x28C), &hud, 4) || !hud || !peek(hud + 0x14, &arr, 4) || !arr ||
+        !peek(hud + 0x1C, &count, 4) || count != slots ||
+        (danger && (!peek(hud + 0x10, &size, 4) || size != slots)) ||
+        !peek(fn, got, danger ? 4 : 5) || memcmp(got, danger ? want_danger : want, danger ? 4 : 5))
+        return 0;
+    __try {
+        ((AdShowMsgFn)(void *)(UINT_PTR)fn)((void *)(UINT_PTR)hud, NULL, text_, id, a3, a4, 2.6f);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    say("auto-drive: native notice dispatched%s%s", danger ? " (danger)" : "", kind1 ? " (kind1)" : "");
+    return 1;
+}
+
+static int ad_notice_native(const char *text_, int danger) {
+    return ad_notice_native2(text_, 0, danger, 0, 0, 200);
+}
+
+static void ad_notice_toggle(const char *text_) {
+    if (!ad_notice_native(text_, 0)) ad_notice(text_);
+}
+
+static void ad_notice_danger(const char *text_) {
+    /* The game's danger shape, measured live in an elimination
+       (2026-12-14): kind0 object, danger fn, a3=0, a4=2 - the a4 is
+       what renders the orange/red alert banner (a4=0 renders plain
+       cyan, checked live). */
+    if (!ad_notice_native2(text_, 0, 1, 0, 2, 200)) ad_notice(text_);
 }
 
 /* Released builds (no OVERLAY_DEV: dinput8.dll and the .asi) never let
@@ -2680,8 +2976,14 @@ static void build(float W, float H) {
     float cut_y = H - margin - 42 * ui;
     float map_top = cut_y + 36 * ui - mh;
     g_map_cut_y = cut_y;
-    if ((showing && !g_ad_was_showing && any_ad) || (any_ad && showing && !g_ad_was_ai))
+    if ((showing && !g_ad_was_showing && any_ad) || (any_ad && showing && !g_ad_was_ai)) {
         g_ad_anim_t0 = GetTickCount(); /* the ring sweeps in from top-centre */
+        g_ad_ring_off_t0 = 0;
+    }
+    if (any_ad)
+        g_ad_ring_col = user_ad ? COL(64, 220, 255, 235) : COL(148, 158, 172, 235);
+    else if (g_ad_was_ai && showing)
+        g_ad_ring_off_t0 = GetTickCount(); /* auto-drive dropped: the ring sweeps back out */
     g_ad_was_showing = showing;
     g_ad_was_ai = any_ad && showing;
     if (showing) build_map(margin, map_top, mw, mh, ui, cars, count, you, has_camera ? cam : NULL);
@@ -2716,17 +3018,21 @@ static void build(float W, float H) {
             glow_text(margin + mw * 0.5f - sw * 0.5f, cut_y - ss - 10 * ui, ss,
                       status_col, COL(0, 0, 0, 200), status);
         }
-        if (any_ad) {
+        if (any_ad || (g_ad_ring_off_t0 && (LONG)(GetTickCount() - g_ad_ring_off_t0) < 800)) {
             /* The ring round the disc, clipped at its flat bottom like
                the disc itself: the arc simply ends at the chord, with
                no border along the flat. It sweeps in from top-centre in
                both directions at once (clockwise and anticlockwise arms
-               meeting at the bottom, below the flat), then stays whole. */
+               meeting at the bottom, below the flat), then stays whole.
+               When auto-drive drops it sweeps back out the same way
+               (prog runs 1 -> 0) instead of vanishing. */
             float cxm = margin + mw * 0.5f;
             float cym = map_top + mh * 0.5f;
             float rad = mh * 0.5f + 2 * ui, bw = 1.5f * ui;
-            float prog = (float)(GetTickCount() - g_ad_anim_t0) / 800.0f;
-            DWORD ring_col = user_ad ? COL(64, 220, 255, 235) : COL(148, 158, 172, 235);
+            float prog = any_ad ? (float)(GetTickCount() - g_ad_anim_t0) / 800.0f
+                                : 1.0f - (float)(GetTickCount() - g_ad_ring_off_t0) / 800.0f;
+            DWORD ring_col = any_ad ? (user_ad ? COL(64, 220, 255, 235) : COL(148, 158, 172, 235))
+                                     : g_ad_ring_col;
             int steps, i, side;
             if (prog > 1.0f) prog = 1.0f;
             if (prog < 0.0f) prog = 0.0f;
@@ -3101,12 +3407,77 @@ static const GUID IID_OverlayTex9 = {0x85c31227, 0x3de5, 0x4f00,
    back exactly as they were. Called from inside the game's frame (begin_scene =
    0, drawing into the target the game is filling) or at Present (begin_scene =
    1, into the backbuffer). */
+/* The F10 debug graph, top-right: frame interval (cyan) and our draw
+   time (orange) on one 0-50 ms axis, one sample per Present. */
+static void draw_perf(float W, float H) {
+    if (!g_debug || !g_perf_n) return;
+    float ui = H / 1080.0f * 0.75f;
+    float margin = 18 * ui, pw = 380 * ui;
+    int tlines = g_perf_tgroup_n < 18 ? g_perf_tgroup_n : 18;
+    float ph = 128 * ui + (g_perf_tgroup_n ? (24 + tlines * 16) * ui : 0);
+    float x = W - pw - margin, y = margin;
+    panel(x, y, pw, ph, ui);
+    float px = x + 10 * ui, pw2 = pw - 20 * ui;
+    float ptop = y + 32 * ui, ph2 = 128 * ui - 42 * ui, bottom = ptop + ph2;
+    for (int k = 0; k < 2; k++) {
+        float gy = bottom - (k ? 33.3f : 16.7f) / 50.0f * ph2;
+        rect(L_FG, px, gy, pw2, 1 * ui, COL(255, 255, 255, 50));
+    }
+    int oldest = (g_perf_head - g_perf_n + PERF_N) % PERF_N;
+    for (int s = 0; s < 2; s++) {
+        DWORD c = s ? COL(255, 170, 60, 255) : COL(64, 220, 255, 255);
+        float prevx = 0, prevy = 0;
+        for (int i = 0; i < g_perf_n; i++) {
+            float v = s ? g_perf_ovl[(oldest + i) % PERF_N] : g_perf_frame[(oldest + i) % PERF_N];
+            if (v > 50.0f) v = 50.0f;
+            float sx = px + pw2 * (float)i / (PERF_N - 1);
+            float sy = bottom - v / 50.0f * ph2;
+            if (i) line(L_FG, prevx, prevy, sx, sy, 1.5f * ui, c);
+            prevx = sx, prevy = sy;
+        }
+    }
+    float avg_f, avg_o, max_f;
+    perf_avgs(&avg_f, &avg_o, &max_f);
+    char buf[96];
+    float ts = 14 * ui;
+    text(x + 10 * ui, y + 8 * ui, ts, C_WHITE, "PERF ms");
+    snprintf(buf, sizeof buf, "FRAME %.1fms %.0ffps  DRAW %.2fms %.1f%%",
+             avg_f, avg_f > 0 ? 1000.0f / avg_f : 0.0f, avg_o, avg_f > 0 ? avg_o / avg_f * 100.0f : 0.0f);
+    text(x + pw - 10 * ui - text_width(ts, buf), y + 8 * ui, ts, C_LABEL, buf);
+    if (g_perf_tgroup_n) {
+        float ty = y + 128 * ui + 4 * ui;
+        snprintf(buf, sizeof buf, "THREADS %d", g_perf_thread_total);
+        text(x + 10 * ui, ty, ts, C_WHITE, buf);
+        ty += 18 * ui;
+        for (int i = 0; i < tlines; i++) {
+            const PerfThreadGroup *g = &g_perf_tgroups[i];
+            if (g->delta > 0)
+                snprintf(buf, sizeof buf, "x%-3d(+%d) %s %.0f%% %s", g->count, g->delta, g->label,
+                         g->cpu_pct, g->name);
+            else
+                snprintf(buf, sizeof buf, "x%-3d %s %.0f%% %s", g->count, g->label, g->cpu_pct, g->name);
+            text(x + 10 * ui, ty, ts, g->bad ? C_RED : C_LABEL, buf);
+            ty += 16 * ui;
+        }
+        if (g_perf_tgroup_n > tlines) {
+            snprintf(buf, sizeof buf, "+%d more groups", g_perf_tgroup_n - tlines);
+            text(x + 10 * ui, ty, ts, C_DIM, buf);
+        }
+    }
+}
+
 static void draw_overlay(IDirect3DDevice9 *d, int at_present) {
     if (!g_visible) return;
+    LARGE_INTEGER pt0;
+    QueryPerformanceCounter(&pt0);
     IDirect3DSurface9 *target = NULL;
     if (at_present) {
-        if (FAILED(IDirect3DDevice9_GetBackBuffer(d, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target))) return;
+        if (FAILED(IDirect3DDevice9_GetBackBuffer(d, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target))) {
+            perf_ovl_from(&pt0);
+            return;
+        }
     } else if (FAILED(IDirect3DDevice9_GetRenderTarget(d, 0, &target))) {
+        perf_ovl_from(&pt0);
         return;
     }
     D3DSURFACE_DESC desc;
@@ -3114,9 +3485,11 @@ static void draw_overlay(IDirect3DDevice9 *d, int at_present) {
     if (g_frames <= 1) say("first frame: %ux%u", desc.Width, desc.Height);
     ensure_texture(d);
     build((float)desc.Width, (float)desc.Height);
+    draw_perf((float)desc.Width, (float)desc.Height);
 
     IDirect3DStateBlock9 *saved = NULL;
     if (FAILED(IDirect3DDevice9_CreateStateBlock(d, D3DSBT_ALL, &saved))) {
+        perf_ovl_from(&pt0);
         IDirect3DSurface9_Release(target);
         return;
     }
@@ -3159,6 +3532,7 @@ static void draw_overlay(IDirect3DDevice9 *d, int at_present) {
     IDirect3DStateBlock9_Apply(saved);
     IDirect3DStateBlock9_Release(saved);
     IDirect3DSurface9_Release(target);
+    perf_ovl_from(&pt0);
 }
 
 /* The login paste section lives in paste.c (kept separate: it only needs the
@@ -3900,7 +4274,7 @@ static void overlay(IDirect3DDevice9 *d) {
         snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
         WritePrivateProfileStringA("overlay", "autodrive", "0", path);
         say("auto-drive off: released builds do not drive online");
-        ad_notice("AUTO-DRIVE OFF (ONLINE)");
+        ad_notice_toggle("AUTO-DRIVE OFF (ONLINE)");
     }
     /* The one moment the game window may retake the front: a race
        starting (its input capture resumes with it). Loads, resets and
@@ -3938,7 +4312,7 @@ static void overlay(IDirect3DDevice9 *d) {
                 WritePrivateProfileStringA("overlay", "autodrive", g_autodrive ? "1" : "0", path);
                 say("auto-drive %s (F11)", g_autodrive ? "on" : "off");
                 if (g_autodrive) g_ad_anim_t0 = GetTickCount(); /* ring sweeps in */
-                ad_notice(g_autodrive ? "AUTO-DRIVE ON" : "AUTO-DRIVE OFF");
+                ad_notice_toggle(g_autodrive ? "AUTO-DRIVE ON" : "AUTO-DRIVE OFF");
             }
         }
 #ifdef OVERLAY_DEV
@@ -4001,7 +4375,7 @@ static void overlay(IDirect3DDevice9 *d) {
                 snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
                 WritePrivateProfileStringA("overlay", "autodrive", "0", path);
                 say("auto-drive off: steering input takes over (F11)");
-                ad_notice("AUTO-DRIVE OFF");
+                ad_notice_danger("AUTODRIVE DISENGAGED");
             }
         }
         if (!paste_in_progress() && key_pressed('V') && (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
@@ -4017,6 +4391,7 @@ static void overlay(IDirect3DDevice9 *d) {
         say("hooked Reset on the game's device (vtable %p)", (void *)*(void ***)d);
     }
     if (g_frames++ % 30 == 1) read_settings();
+    if (g_debug && g_frames % 30 == 1) perf_snapshot_threads();
     /* Until the pass block is found, look again often: the movie is
        rendered wrong in the meantime, so this wants to be short. */
     if (g_movie_size_ok && g_frames % (g_movie_pass ? 60 : 10) == 0) movie_patch_size();
@@ -4154,6 +4529,32 @@ static void *g_vtable_old;
 static HRESULT WINAPI hook_present(IDirect3DDevice9 *d, const RECT *src, const RECT *dst,
                                    HWND window, const RGNDATA *dirty) {
     InterlockedIncrement(&g_inflight);
+    { /* One perf sample: this frame's interval, and the overlay draw
+         time accumulated since the last Present (this frame's UI-pass
+         draw, usually). */
+        static LARGE_INTEGER last;
+        static int have_last, logged;
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        float frame_ms = have_last ? perf_delta_ms(&last, &now) : 0.0f;
+        last = now;
+        have_last = 1;
+        if (frame_ms > 250.0f) frame_ms = 250.0f;
+        g_perf_frame[g_perf_head] = frame_ms;
+        g_perf_ovl[g_perf_head] = g_perf_ovl_calls ? g_perf_ovl_sum / g_perf_ovl_calls : 0.0f;
+        g_perf_ovl_sum = 0;
+        g_perf_ovl_calls = 0;
+        g_perf_head = (g_perf_head + 1) % PERF_N;
+        if (g_perf_n < PERF_N) g_perf_n++;
+        if (g_debug && ++logged >= 600) {
+            float avg_f, avg_o, max_f;
+            logged = 0;
+            perf_avgs(&avg_f, &avg_o, &max_f);
+            say("perf: frame %.2f ms avg (max %.1f, %.0f fps), overlay draw %.3f ms (%.1f%%)",
+                avg_f, max_f, avg_f > 0 ? 1000.0f / avg_f : 0.0f, avg_o,
+                avg_f > 0 ? avg_o / avg_f * 100.0f : 0.0f);
+        }
+    }
     if (g_release_rt) release_map_rt();
     if (g_release_all && g_texture) {
         IDirect3DTexture9_Release(g_texture);

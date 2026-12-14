@@ -78,7 +78,9 @@ powerplay fire buttons still work while it drives;
 signalled by a cyan ring sweeping round the map and an
 "AUTO-DRIVE ON" line along the bottom of the map, under your car marker
 and above the prompt (the F11 prompt itself always reads "AUTODRIVE"),
-with the road pale cyan. Released builds never engage
+with the road pale cyan. Toggle notices go through the game's own HUD
+banner: F11 off reads "AUTO-DRIVE OFF", steering back in reads
+"AUTODRIVE DISENGAGED" in the game's orange alert style. Released builds never engage
 it in an online race. When the game itself puts its AI on your car that
 line reads "AI DRIVING" with a grey ring and a grey road, and neither
 F11 nor steering can take the car back until the game hands it over);
@@ -156,7 +158,11 @@ animations and the power level are exactly the game's.
 The debug layer (F10, off by default) adds the full-screen projection (the
 road, the game's AI line, every car's bounding box and name in the game
 camera's own projection), the AI line, your trail and the cars' names on the map,
-and steering, slip and RPM readouts.
+steering, slip and RPM readouts, and a panel at the top right: the frame
+time and fps against the overlay's own draw time (one sample per frame,
+0-50 ms), and the game's threads grouped by start address with each
+group's share of one CPU core. Groups that grow between snapshots, and
+the known runaway-worker starts, are shown in red.
 
 Everything comes from the game's memory, with the addresses in the server
 repository's `docs/game-internals.md` (github.com/splitsecpclive/server).
