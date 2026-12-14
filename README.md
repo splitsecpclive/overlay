@@ -15,9 +15,17 @@ nothing anywhere.
 
 1. Download `splitsecpclive-overlay.zip` from the
    [latest release](https://github.com/splitsecpclive/overlay/releases/latest).
-2. Put `dinput8.dll` from it into the game's folder, next to `SplitSecond.exe`
-   (Steam: right-click the game, Manage, Browse local files).
+2. Put both `dinput8.dll` and `splitsecpclive-overlay.asi` from it into the
+   game's folder, next to `SplitSecond.exe` (Steam: right-click the game,
+   Manage, Browse local files).
 3. Start the game. The HUD shows during races.
+
+The `dinput8.dll` in the zip is a small ASI loader. It forwards DirectInput
+calls from the game to the system DLL. It also loads
+`splitsecpclive-overlay.asi` from the game folder. The overlay code runs
+from that `.asi` file. A source build also produces a single-file proxy,
+`build\x86\dinput8.dll`. That file is the DirectInput proxy and the overlay
+in one DLL. It needs no `.asi` file.
 
 The game then runs in a borderless window covering the screen instead of
 exclusive fullscreen, at the resolution it is set to. The game has no
@@ -35,9 +43,10 @@ display mode is never switched, so other monitors are not disturbed. (The
 game still renders at the resolution chosen, then presents it at the window's
 size.)
 
-To remove it, delete `dinput8.dll` (and `overlay.ini`, `overlay.log`) from
-that folder. The game loads it as its DirectInput DLL and the overlay passes
-those calls on to Windows' own, so controls work as before.
+To remove the overlay, delete `splitsecpclive-overlay.asi`, `dinput8.dll`,
+`overlay.ini` and `overlay.log` from the game folder. Delete only the
+`.asi` to turn the overlay off. The loader stays in place and keeps
+forwarding DirectInput calls, so the game still runs.
 
 At boot the overlay skips the intro movies and passes the title screen's
 Press Start by itself, along the game's own paths (a tap of A on pad 0 while
@@ -54,11 +63,12 @@ the field is cleared first, so a shorter paste replaces what was typed).
 This types through the keyboard, so characters that need AltGr on the
 current layout work too.
 
-If another mod already uses a `dinput8.dll` (an ASI loader, say), use
-`splitsecpclive-overlay.asi` from the zip instead: put it where that loader
-looks for `.asi` files (the game's folder, or its `scripts` or `plugins`
-folder) and leave our `dinput8.dll` out. With both installed by mistake, only
-one copy runs.
+If another mod already puts an ASI loader in `dinput8.dll`, leave our loader
+out. Put `splitsecpclive-overlay.asi` where that loader looks for `.asi`
+files. That is usually the game folder, or a `scripts` or `plugins` folder
+next to the exe. Installing both our proxy `dinput8.dll` and the `.asi`
+runs only one copy of the overlay. The instance mutex stops the second
+copy.
 
 Keys: **F7** km/h or mph, **F8** HUD on or off, **F10**
 debug view, **F11** auto-drive (the game's own AI drives your car, as it
@@ -153,26 +163,32 @@ repository's `docs/game-internals.md` (github.com/splitsecpclive/server).
 
 ## Build
 
-Needs Visual Studio with the C++ tools (any recent one; `build.cmd` finds it
-with `vswhere`, or set `VSDEVCMD` to its `VsDevCmd.bat`). The game, and so the
-DLL, is 32-bit. `build.cmd` writes `build\x86\dinput8.dll` and
-`build\x86\splitsecpclive-overlay.asi` (the release builds for players) and
-`build\x86\overlay.dll`, a development build that can replace a running
-injected copy, plus `splitsecpclive-overlay-dev.asi`, the same development
-build for an ASI-loader install, and `asi-loader-dinput8.dll`, a minimal
-local ASI loader (named `dinput8.dll` next to the game, it loads the
-`.asi` files beside the exe). `eject.exe` is built too. Pushes to `main`
-are built by GitHub Actions; release-please keeps a release pull request
-from the Conventional Commits, and merging it publishes a release with
-the zip.
+Needs Visual Studio with the C++ tools. Any recent version works.
+`build.cmd` finds it with `vswhere`, or set `VSDEVCMD` to its
+`VsDevCmd.bat`. The game is 32-bit, so the DLL is 32-bit. `build.cmd`
+writes the release builds `build\x86\dinput8.dll` and
+`build\x86\splitsecpclive-overlay.asi`. It also writes
+`build\x86\overlay.dll`, the development build. A development build can
+replace a running injected copy. `build.cmd` also writes
+`splitsecpclive-overlay-dev.asi`. That file is the same development build
+for an ASI-loader install. It has no DirectInput exports. `build.cmd`
+writes `asi-loader-dinput8.dll` too. That file is the minimal local ASI
+loader. Copy it into the game folder as `dinput8.dll`. It loads the
+`.asi` files beside the exe. `build.cmd` also builds `eject.exe`. GitHub
+Actions builds pushes to `main`. Release-please keeps a release pull
+request from the Conventional Commits. Merging that pull request
+publishes a release with the zip. The zip contains the ASI loader as
+`dinput8.dll` and the release `.asi` beside it. Players install the
+overlay the same way as the local development install.
 
-Development builds only (`overlay.dll`): **F9** toggles auto route switch
-(no HUD prompt). Route switch is an L2 powerplay, so while on it taps
-RShift - but only while the game's own route-switch prompt is showing
-(the overlay hooks the HUD show-message call that puts that prompt up):
-handy for bringing on a route change on demand (Downtown, say) and
-watching the map follow, with the flipped sections in `overlay.log`.
-That log also records your power level changes in every build
+Only development builds (`overlay.dll`) have this. **F9** toggles auto
+route switch. The toggle has no HUD prompt. Route switch is an L2
+powerplay. While it is on, the overlay taps RShift. It taps only while
+the game's route-switch prompt is showing. The overlay hooks the HUD
+show-message call that puts that prompt up. This lets you bring on a
+route change on demand, for example on Downtown, and watch the map
+follow. The flipped sections appear in `overlay.log`. That log also
+records power level changes in every build
 (`power level N (amount ...)`).
 
 For development, an `overlay-track.bin` next to the DLL replaces the game's
@@ -196,14 +212,15 @@ copy build\x86\overlay.dll build\x86\%dev%
 build\x86\eject.exe <pid>      unloads the running one
 ```
 
-A new development copy from a different path replaces the running one: it
-signals the old copy to unload, waits for it to release the instance, and
-takes over. An installed release `dinput8.dll` or `.asi` still prevents an
-injection (swap those by restarting onto the new file), but with the
-development `.asi` installed through the ASI loader a fresh injection
-takes over live, no restart and no eject needed. Injecting the same file
-path again does nothing, because Windows returns the already-loaded
-module; use a fresh copy with a new name, as above.
+A new development copy from a different path replaces the running one. It
+signals the old copy to unload. It waits for the old copy to release the
+instance. Then it takes over. An installed release `dinput8.dll` or
+release `.asi` still prevents an injection. Swap those by restarting the
+game onto the new file. With the development `.asi` installed through
+the ASI loader, a fresh injection takes over live. No restart and no
+eject are needed. Injecting the same file path again does nothing.
+Windows returns the already-loaded module. Use a fresh copy with a new
+name, as above.
 
 When the game runs under a debugger, inject only once it has reached the
 main menu and settled: injecting during startup, while shader compilation

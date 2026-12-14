@@ -66,7 +66,7 @@ void maybe_hook_bind(void) {
                 if (slot == targets[i] && slot != (UINT_PTR)hook_bind) break;
             if (i == ntargets) continue;
             g_bind_orig = (BindFn)slot;
-            g_bind_slot = &ft->u1.Function;
+            g_bind_slot = (UINT_PTR *)&ft->u1.Function;
             if (!VirtualProtect(&ft->u1.Function, sizeof ft->u1.Function, PAGE_READWRITE, &old)) {
                 say("bind hook: IAT not writable");
                 return;
