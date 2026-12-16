@@ -167,6 +167,83 @@ the known runaway-worker starts, are shown in red.
 Everything comes from the game's memory, with the addresses in the server
 repository's `docs/game-internals.md` (github.com/splitsecpclive/server).
 
+## Reading the game's state (dev build only)
+
+The development build (`splitsecpclive-overlay-dev.asi` / the injected
+`overlay.dll`; never the release `dinput8.dll`) writes `overlay.state` next to
+the DLL about four times a second, so a lab driver reads where the game is
+with one `cat` instead of a screenshot (the file is replaced in one step, never
+half written):
+
+```
+time=03:47:13.144     wall clock of the write (same clock as overlay.log)
+frame=1680            overlay frames so far; if it stops, the game is hung
+focus=1               the game window has input focus (scripted keys only go then)
+phase=race            title | menu | loading | race | paused
+screen=TimerOverlay   the top UI movie's name ("" when none)
+stack=promptbar/Hud/Letterbox/InfoBar/PowerBar/TimerOverlay   every UI movie, bottom to top
+race=running          running | stopped
+keys=idle             idle, or n/total while an overlay.keys script runs
+```
+
+The screen names are the game's own: the front-end manager (at `0x00D64E0C`:
+the movie slots from `+0x0C`, the top index at `+0x54`, each movie's name at
+`+0x14`) keeps a stack of the UI movies on screen, the stack `pause_menu_open()`
+already reads. Every change of the stack is also logged as `screen: <stack>`.
+
+What the stack tells you (sampled on 2026-12-16, VM1 and the ThinkPad):
+
+| Where the game is | `stack` |
+|---|---|
+| title, "PRESS ENTER TO START" | `onlinecountdown/promptbar/FE_Press_Start` (`phase=title`) |
+| profile creation | `.../FE_Press_Start/createsave` |
+| main menu, online menu, mode select, **the lobby** | `onlinecountdown/promptbar` (`phase=menu`) |
+| loading between screens, the race loading | empty (`phase=loading`) |
+| in a race | `promptbar/Hud/Letterbox/InfoBar/PowerBar/TimerOverlay` (`phase=race`, `race=running`) |
+| pause menu | contains `pause` (`phase=paused`) |
+
+**Limits.** The main menu, the online menu, the mode select and the lobby are
+not UI movies on that stack, so all four read `phase=menu`: the overlay does not
+know *which* menu. For that use the server: its API (`GET /api/v1/state`)
+lists each signed-in player, the lobbies and who is in them, and a lobby's
+`FE_lobby` screen is the only one of them found as a heap object (below).
+Lobby rows and their SYNCING / EMPTY states, the countdown and the highlighted
+menu tile are Scaleform text and are not read; a screenshot is still the way to
+see those.
+
+### `waitfor` and the other key-script commands
+
+`overlay.keys` (written atomically next to the DLL; consumed once) takes, one
+per line: `tap <Key>`, `type <text>`, `wait <ms>` and
+
+- `waitfor <timeout_ms> <text>` - hold until a movie name on the stack contains
+  the text (case-insensitive); if the timeout passes first the script stops and
+  logs it, so no keys are sent blind. `waitfor 60000 pause` after an Escape,
+  `waitfor 90000 timeroverlay` for the start of a race.
+- Research commands that write to `overlay.log`: `dump <label>` (raw words of
+  the front-end manager), `scan <label>` (every distinct `FE_...` name in
+  private memory), `refscan <label>` (every word that points at one of the
+  game's screen-name strings: `refscan lobby` found the lobby screen's object).
+  Touching `overlay.dump` logs the manager's named children once.
+
+### Where the menu screens are (research notes, 2026-12-16)
+
+The game keeps a static table of its screen names (`FE_title_screen`,
+`FE_main_menu`, `FE_online_play`, `FE_lobby`, `FE_quick_play`, `FE_start_game`,
+`FE_create_match`, `FE_vehicle_select`, `FE_event_select`, `FE_episode_select`,
+`FE_popup`, `FE_options`, `FE_stats`, `FE_leaderboards`, ...), present on every
+screen. `refscan` over the whole private address space shows 56 words pointing at
+those names at the title and the main menu (the table and the vehicle-select
+resources), 42 in the online menu and mode select, and one extra at the lobby: a
+heap word at `1C98CD4C` (varies per run) pointing at `FE_lobby`. The manager
+object itself is identical on the main menu, online menu, mode select and
+lobby (a `dump` of its first 0x100 bytes at each screen differed only in the
+slot after the stack's top and the stack depth). So the current menu screen is
+not in the manager; what is still to find is the screen object that is created
+per screen (a pointer to its name appears only while it is alive).
+Do not copy game code or tables into this repository: note what a field is and
+where, as above.
+
 ## Build
 
 Needs Visual Studio with the C++ tools. Any recent version works.
