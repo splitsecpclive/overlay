@@ -491,6 +491,90 @@ static void state_dump(void) {
     say("dump: done");
 }
 
+/* The front-end layer manager at 0x00D64E04 has a stack of active layer
+   ids (+0x24 count, +0x28 array) and a table of screen objects (+0x04,
+   0x98-byte entries, object pointer at +0x94).  The 3D menu screens own a
+   System::UI::cDynamicMenu (vptr 0xBABBB4); its config object (+0x88)
+   points back to the screen at +0x04.  cDynamicMenu::GetMenuPosition()
+   (0x44EA00) returns the newest queued index (+0x60 count, +0x64 array)
+   or the base index +0x58; +0x7C is the item count.  The menu objects are
+   all allocated once at front-end start, so scan for them lazily per
+   screen and cache them. */
+typedef struct { DWORD obj, cfg, owner; } MenuRef;
+static MenuRef g_menus[64];
+static int g_menu_n;
+static DWORD g_menu_scanned_for;
+
+static void menu_scan(void) {
+    MEMORY_BASIC_INFORMATION mbi;
+    BYTE *addr = (BYTE *)0x10000;
+    ULONGLONG started = GetTickCount64();
+    g_menu_n = 0;
+    while (addr < (BYTE *)0x7FFE0000 && VirtualQuery(addr, &mbi, sizeof mbi) == sizeof mbi) {
+        BYTE *base = (BYTE *)mbi.BaseAddress;
+        SIZE_T size = mbi.RegionSize, k;
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READWRITE)) &&
+            !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && size < 0x10000000u) {
+            for (k = 0; k + 4 <= size; k += 4) {
+                if (*(DWORD *)(base + k) != 0x00BABBB4u) continue;
+                if (g_menu_n < (int)(sizeof g_menus / sizeof g_menus[0])) {
+                    DWORD o = (DWORD)(UINT_PTR)(base + k), cfg = word(o + 0x88);
+                    g_menus[g_menu_n].obj = o;
+                    g_menus[g_menu_n].cfg = cfg;
+                    g_menus[g_menu_n].owner = cfg >= 0x10000u ? word(cfg + 4) : 0;
+                    g_menu_n++;
+                }
+            }
+        }
+        addr = base + size;
+        if (GetTickCount64() - started > 8000) break;
+    }
+}
+
+/* Index of the highlighted item on the active 3D menu, or -1.  *count is
+   the menu's item count when known. */
+static int menu_read(int *count) {
+    DWORD fm, tbl, stk, scnt, id, active;
+    int attempt, i;
+    *count = 0;
+    fm = word(0x00D64E04u);
+    if (fm < 0x10000u) return -1;
+    scnt = word(fm + 0x24);
+    stk = word(fm + 0x28);
+    tbl = word(fm + 0x04);
+    if (scnt < 1 || scnt > 16 || stk < 0x10000u || tbl < 0x10000u) return -1;
+    id = word(stk + 4 * (scnt - 1));
+    if (id >= 0x40) return -1;
+    active = word(tbl + id * 0x98 + 0x94);
+    if (active < 0x10000u) return -1;
+    for (attempt = 0; attempt < 2; attempt++) {
+        int stale = 0;
+        for (i = 0; i < g_menu_n; i++) {
+            DWORD o, cfg, val, qn, arr;
+            if (g_menus[i].owner != active) continue;
+            o = g_menus[i].obj;
+            cfg = g_menus[i].cfg;
+            if (word(o) != 0x00BABBB4u || word(o + 0x88) != cfg || word(cfg + 4) != active) {
+                stale = 1;
+                break;
+            }
+            qn = word(o + 0x60);
+            arr = word(o + 0x64);
+            if (qn > 0 && qn <= 3 && arr >= 0x10000u) val = word(arr + 4 * (qn - 1));
+            else val = word(o + 0x58);
+            *count = (int)word(o + 0x7c);
+            return (int)val;
+        }
+        if (attempt == 0 && (stale || g_menu_n == 0 || active != g_menu_scanned_for)) {
+            menu_scan();
+            g_menu_scanned_for = active;
+            continue;
+        }
+        break;
+    }
+    return -1;
+}
+
 static int state_has(const char *want);
 
 /* A coarse phase from the movie stack (read just before): the menus, the
@@ -632,10 +716,11 @@ static const UiEntry *ui_latest(const char *key) {
    gone: ui_frame says when the newest write happened. */
 static int ui_summary(char *out, size_t cap) {
     static const char *const legend[] = {"A", "B", "X", "Y", "START"};
-    int n = 0, i;
+    int n = 0, i, msel, mcnt = 0;
     const UiEntry *e;
     char key[120];
     if (!g_ui_n) return 0;
+    msel = menu_read(&mcnt);
     EnterCriticalSection(&g_ui_cs);
     e = ui_latest("()main.SetTitleText");
     n += snprintf(out + n, cap - (size_t)n, "title=%s\n", e ? e->val : "");
@@ -648,16 +733,25 @@ static int ui_summary(char *out, size_t cap) {
     n += snprintf(out + n, cap - (size_t)n, "\n");
     e = ui_latest("main.bar_mc.message_mc.message_txt.text");
     n += snprintf(out + n, cap - (size_t)n, "message=%s\n", e ? e->val : "");
-    e = ui_latest("()_root.theController_mc.GetMenuPosition");
-    n += snprintf(out + n, cap - (size_t)n, "menu_position=%s\n", e ? e->val : "");
+    e = ui_latest("main.bar_mc.help_mc.helpText1_txt.text");
+    n += snprintf(out + n, cap - (size_t)n, "help=%s\n", e ? e->val : "");
+    if (msel >= 0)
+        n += snprintf(out + n, cap - (size_t)n, "menu_selected=%d\nmenu_items=%d\n", msel, mcnt);
+    else
+        n += snprintf(out + n, cap - (size_t)n, "menu_selected=\nmenu_items=\n");
     e = ui_latest("()_root.SetCountdown");
     n += snprintf(out + n, cap - (size_t)n, "countdown=%s\n", e ? e->val : "");
     e = ui_latest("()_root.SetEventDetails");
     n += snprintf(out + n, cap - (size_t)n, "event=%s\n", e ? e->val : "");
-    for (i = 0; i < g_ui_n; i++)
-        if (!strncmp(g_ui[i].key, "()_root.SetupPlayer[", 20) && n + 200 < (int)cap)
-            n += snprintf(out + n, cap - (size_t)n, "player[%s=%s\n", g_ui[i].key + 20, g_ui[i].val);
-    n += snprintf(out + n, cap - (size_t)n, "ui_frame=%lu\n", (unsigned long)g_ui[g_ui_n - 1].frame);
+    {
+        DWORD newest = 0;
+        for (i = 0; i < g_ui_n; i++) {
+            if (g_ui[i].frame > newest) newest = g_ui[i].frame;
+            if (!strncmp(g_ui[i].key, "()_root.SetupPlayer[", 20) && n + 200 < (int)cap)
+                n += snprintf(out + n, cap - (size_t)n, "player[%s=%s\n", g_ui[i].key + 20, g_ui[i].val);
+        }
+        n += snprintf(out + n, cap - (size_t)n, "ui_frame=%lu\n", (unsigned long)newest);
+    }
     LeaveCriticalSection(&g_ui_cs);
     return n;
 }

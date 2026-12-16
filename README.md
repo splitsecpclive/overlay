@@ -209,8 +209,10 @@ the C++ last wrote into the UI to `overlay.state`:
 ```
 title=PUBLIC LOBBY - RACE        the screen's title (a TEXT_ key or literal text)
 legend=A: | B:TEXT_QUIT_LOBBY | X:TEXT_CHANGE_CAR | Y:TEXT_MY_STATS | START:START GAME
-message=TEXT_PLEASE_WAIT         the prompt bar's message box
-menu_position= => 0              last GetMenuPosition reply (only asked on Enter)
+message=TEXT_CHECKING_FOR_DLC_UNLOCKS   the prompt bar's message box
+help=TEXT_SEASON_HELP            help line of the highlighted menu item (a TEXT_ key)
+menu_selected=0                  highlighted item of the active 3D menu (0-based)
+menu_items=10                    that menu's item count
 countdown=18 | true | true       lobby countdown (seconds | shown | ...)
 event=0 | TEXT_airport_test_03_A_TRACK | TEXT_airport_test_03_A_SUBTRACK
 player[0]=0 | Selected | VM1 | - | true | 99     slot | state | name or TEXT_INVITE | ...
@@ -220,11 +222,18 @@ ui_frame=1618                    frame of the newest UI write (staleness)
 
 Seen so far: `title` is `TEXT_FE_main_menu_NAME`, `TEXT_FE_online_play_NAME`,
 `TEXT_CHOOSE_GAMEMODE`, then `PUBLIC LOBBY - RACE`; empty lobby slots read
-`TEXT_INVITE`. Values lag nothing but can be stale when a screen closes: a
-`title` stays until the next screen writes its own, so compare `ui_frame` with
-`frame` and use `screen:` log lines for transitions. Not visible: the
-highlighted menu tile (the movie's own ActionScript tracks it; count your
-`tap`s from the title instead) and anything the movie draws on its own.
+`TEXT_INVITE`. `help` is the prompt bar's scrolling help line: the 3D menu
+rewrites it on every selection change (`TEXT_SEASON_HELP`,
+`TEXT_FE_online_play_NAME_HELP`, `TEXT_PUBLIC_RACE_HELP`, ...), so it names
+the highlighted tile together with `menu_selected` / `menu_items`.
+`menu_selected` comes from the C++ `cDynamicMenu` of the active front-end
+layer (the Scaleform movie only receives the resulting help text and tile
+animations), and is empty on screens without one (title, loading, lobby).
+Values lag nothing but can be stale when a screen closes: a `title` stays
+until the next screen writes its own, so compare `ui_frame` with `frame` and
+use `screen:` log lines for transitions. Still not visible: anything the
+movie draws on its own (including the lobby's selected row, which is not a
+`cDynamicMenu`).
 
 ### The UI capture (how it works)
 
@@ -269,15 +278,33 @@ The game keeps a static table of its screen names (`FE_title_screen`,
 `FE_main_menu`, `FE_online_play`, `FE_lobby`, `FE_quick_play`, `FE_start_game`,
 `FE_create_match`, `FE_vehicle_select`, `FE_event_select`, `FE_episode_select`,
 `FE_popup`, `FE_options`, `FE_stats`, `FE_leaderboards`, ...), present on every
-screen. `refscan` over the whole private address space shows 56 words pointing at
-those names at the title and the main menu (the table and the vehicle-select
-resources), 42 in the online menu and mode select, and one extra at the lobby: a
-heap word at `1C98CD4C` (varies per run) pointing at `FE_lobby`. The manager
-object itself is identical on the main menu, online menu, mode select and
-lobby (a `dump` of its first 0x100 bytes at each screen differed only in the
-slot after the stack's top and the stack depth). So the current menu screen is
-not in the manager; what is still to find is the screen object that is created
-per screen (a pointer to its name appears only while it is alive).
+screen; `refscan` over the whole private address space finds words pointing at
+those names. The front-end **layer** manager is at `0x00D64E04`: `+0x04` is a
+table of `0x98`-byte entries with the layer/screen object pointer at `+0x94`
+(the layer ID is the table index), `+0x24` the active layer stack count and
+`+0x28` its ID array. The top of that stack is the active screen: `[7, 9]` on
+the main menu (id 9 = `cMainMenu`, vptr `0xBB0F1C`), `[7, 9, 27]` on the online
+menu (id 27 = `cOnlinePlay`, vptr `0xBAFAD4`), and id 46 = `cLobby` (vptr
+`0xBAF814`). The 3D menus are not Scaleform screens: each menu screen owns a
+`System::UI::cDynamicMenu` (vptr `0xBABBB4`; cMainMenu `+0x140`, cOnlinePlay
+`+0x13C`) whose config object (`+0x88`) points back to the screen at `+0x04`,
+which is how `overlay.state` finds the active one without hard-coding every
+screen's menu offset.
+
+`cDynamicMenu` holds the highlighted item: `+0x58` is the current index and
+`+0x60`/`+0x64` a small (3-entry) pending queue; `GetMenuPosition` (`0x44EA00`)
+returns the newest queued index or `+0x58`. `+0x7C` is the item count passed
+to `Configure` (`0x45E230`): 10 on the main menu, 3 on the online menu. The
+screen's input handler steps it through `0x45DBF0`/`0x45DC70` (left/right)
+into `0x45DB70`, and the per-frame update calls the config object's vfunc
+(`[config vtable+4]`: for cMainMenu `0x47E2C0`) for every item with a
+selected bool. That vfunc calls `SetActive` on the tile's
+`FE_MediaModule03_Movie` and directly invokes `PlaySelectedLoop` /
+`PlayDeselectedLoop`, which is why the Scaleform setter/invoke capture alone
+never revealed the highlight (the `SetActive` bool is not the selection).
+The main menu's label and help key tables (`0xD6FBE0`, `0xD6FBEC`, ten `{key,
+TEXT_...}` entries each) are read by that vfunc and the prompt-bar help
+update; they are game data and not copied here.
 Do not copy game code or tables into this repository: note what a field is and
 where, as above.
 
