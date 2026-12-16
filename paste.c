@@ -560,6 +560,21 @@ static int menu_read(int *count) {
     active = word(tbl + id * 0x98 + 0x94);
     if (active < 0x10000u) return -1;
     want = menu_owner_for(active);
+    /* cNewQuickPlay (0xBAFD34) embeds its two cDynamicMenu components:
+       read the active one straight from the screen instead of relying on
+       the heap scan having found it (the scan caches at most 64 menus). */
+    if (word(active) == 0x00BAFD34u) {
+        DWORD o = want, cfg = word(o + 0x88), val, qn, arr;
+        if (word(o) == 0x00BABBB4u && cfg >= 0x10000u && word(o + 0x88) == cfg &&
+            word(cfg + 4) == o) {
+            qn = word(o + 0x60);
+            arr = word(o + 0x64);
+            if (qn > 0 && qn <= 3 && arr >= 0x10000u) val = word(arr + 4 * (qn - 1));
+            else val = word(o + 0x58);
+            *count = (int)word(o + 0x7c);
+            return (int)val;
+        }
+    }
     for (attempt = 0; attempt < 2; attempt++) {
         int stale = 0, found = 0, solo = -1, solo_n = 0;
         for (i = 0; i < g_menu_n; i++) {
@@ -1409,7 +1424,7 @@ static void nav_drive(void) {
             return;
         }
         if ((LONG)(now - g_nav_wait_until) >= 0) {
-            if (g_nav_sel_retry < 1 && game_has_focus()) {
+            if (g_nav_sel_retry < 5 && game_has_focus()) {
                 g_nav_sel_retry++;
                 say("nav: selection did not move from %d; retapping %s", g_nav_sel_prev, nav_key_name(g_nav_vk));
                 g_nav_taps++;
