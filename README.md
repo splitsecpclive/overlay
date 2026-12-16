@@ -202,14 +202,51 @@ What the stack tells you (sampled on 2026-12-16, VM1 and the ThinkPad):
 | in a race | `promptbar/Hud/Letterbox/InfoBar/PowerBar/TimerOverlay` (`phase=race`, `race=running`) |
 | pause menu | contains `pause` (`phase=paused`) |
 
-**Limits.** The main menu, the online menu, the mode select and the lobby are
-not UI movies on that stack, so all four read `phase=menu`: the overlay does not
-know *which* menu. For that use the server: its API (`GET /api/v1/state`)
-lists each signed-in player, the lobbies and who is in them, and a lobby's
-`FE_lobby` screen is the only one of them found as a heap object (below).
-Lobby rows and their SYNCING / EMPTY states, the countdown and the highlighted
-menu tile are Scaleform text and are not read; a screenshot is still the way to
-see those.
+**Which menu, and the lobby.** The movie stack cannot tell the menus apart, so
+the dev build also wraps the game's Scaleform movie calls (below) and adds what
+the C++ last wrote into the UI to `overlay.state`:
+
+```
+title=PUBLIC LOBBY - RACE        the screen's title (a TEXT_ key or literal text)
+legend=A: | B:TEXT_QUIT_LOBBY | X:TEXT_CHANGE_CAR | Y:TEXT_MY_STATS | START:START GAME
+message=TEXT_PLEASE_WAIT         the prompt bar's message box
+menu_position= => 0              last GetMenuPosition reply (only asked on Enter)
+countdown=18 | true | true       lobby countdown (seconds | shown | ...)
+event=0 | TEXT_airport_test_03_A_TRACK | TEXT_airport_test_03_A_SUBTRACK
+player[0]=0 | Selected | VM1 | - | true | 99     slot | state | name or TEXT_INVITE | ...
+player[1]=1 | Unselected | TEXT_INVITE |  | true | 0
+ui_frame=1618                    frame of the newest UI write (staleness)
+```
+
+Seen so far: `title` is `TEXT_FE_main_menu_NAME`, `TEXT_FE_online_play_NAME`,
+`TEXT_CHOOSE_GAMEMODE`, then `PUBLIC LOBBY - RACE`; empty lobby slots read
+`TEXT_INVITE`. Values lag nothing but can be stale when a screen closes: a
+`title` stays until the next screen writes its own, so compare `ui_frame` with
+`frame` and use `screen:` log lines for transitions. Not visible: the
+highlighted menu tile (the movie's own ActionScript tracks it; count your
+`tap`s from the title instead) and anything the movie draws on its own.
+
+### The UI capture (how it works)
+
+Every Scaleform movie in the game shares one vtable at `0xC41CF4` (found via the
+prompt bar's movie, the manager table's slot 0, object `+0x68`, then `+4`).
+Slot `+0x2C` (`0x991010`, `ret 12`) sets a path to a value; slot `+0x48`
+(`0x98D2E0`, `ret 16`) invokes a function `(name, &ret, &args, n)`. The dev build
+replaces both slots with wrappers (data patch, nothing in `.text`), keeps the
+latest value per `(movie, path)` and writes `overlay.ui` whenever it changes:
+
+```
+m3 main.bar_mc.buttonB_mc.text_txt.text = TEXT_QUIT_LOBBY @1767 x203
+m16 ()_root.SetupPlayer[3] = 3 | Unselected | TEXT_INVITE |  | true | 0 @1767 x416
+```
+
+`m<n>` numbers movies in first-use order, `()name` is an Invoke with its
+arguments (`SetupPlayer`, `SetActive`, `SetTrack`, `VoipStatus` get one line per
+first argument), `@frame` the last write and `xN` how often. Screens announce
+themselves with `()_root.theController_mc.SetLayerName`, `TransitionIn` and
+`TransitionOut`. The movie sources are in `resident.ark` (extract it per the
+notes; the `.gfx` strings list each movie's functions, for example the lobby
+movie has `SetupPlayer`, `SetEventDetails`, `SetCountdown`).
 
 ### `waitfor` and the other key-script commands
 

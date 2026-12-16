@@ -239,7 +239,7 @@ int paste_in_progress(void) {
    command per line: `tap Key`, `type Text`, `wait MS`, `waitfor MS Screen`. Keys are held for
    300 ms and spaced 900 ms, through the same SendInput path as the login
    paste, so it reaches the game where external injection does not. */
-enum { KEY_WAIT, KEY_TAP, KEY_TYPE, KEY_WAITFOR, KEY_DUMP, KEY_SCAN, KEY_REFSCAN };
+enum { KEY_WAIT, KEY_TAP, KEY_TYPE, KEY_WAITFOR, KEY_DUMP, KEY_SCAN, KEY_REFSCAN, KEY_TABLE, KEY_MOVIE };
 typedef struct {
     int kind;
     WORD vk;
@@ -414,6 +414,62 @@ static void state_refscan(const char *label) {
     say("refscan[%s]: %d refs in %lu ms", label, hits, (unsigned long)(GetTickCount64() - started));
 }
 
+/* `table <label>` in a key script: walk the front-end manager's movie
+   table (manager +0x08, one pointer per registered movie; see
+   docs/game-internals.md "The frontend movie manager") and log each slot's
+   object, its name (+0x14) and its first words, to find which field says a
+   screen is up. Diff two labels. */
+static void state_table(const char *label) {
+    DWORD mgr = word(0x00D64E0Cu), tbl, i;
+    char name[40], line[220];
+    if (!mgr) return;
+    tbl = word(mgr + 0x08);
+    say("table[%s]: manager %08lX table %08lX", label, (unsigned long)mgr, (unsigned long)tbl);
+    if (tbl < 0x10000u) return;
+    for (i = 0; i < 48; i++) {
+        DWORD obj = word(tbl + 4 * i);
+        int n = 0, k;
+        if (obj < 0x10000u) {
+            say("table[%s]: %02lu -", label, (unsigned long)i);
+            continue;
+        }
+        if (!printable_name(obj, name, sizeof name)) strcpy(name, "?");
+        n += snprintf(line + n, sizeof line - (size_t)n, "table[%s]: %02lu %08lX %-22s", label, (unsigned long)i, (unsigned long)obj, name);
+        for (k = 0; k < 6; k++) n += snprintf(line + n, sizeof line - (size_t)n, " %08lX", (unsigned long)word(obj + 4 * (DWORD)k));
+        say("%s", line);
+    }
+}
+
+/* `movie <label>`: find the Scaleform movie object behind the prompt bar
+   (the manager table's slot 0): any word in the bar object, or one level
+   below, that points at an object whose vtable has code at +0x2C (the
+   setter) and +0x48 (Invoke). Logs each candidate with its vtable and the
+   two function addresses, to hook them. */
+static int code_ptr(DWORD v) { return v >= 0x401000u && v < 0xB00000u; }
+static void state_movie(const char *label) {
+    DWORD mgr = word(0x00D64E0Cu), tbl, bar, i, j;
+    if (!mgr) return;
+    tbl = word(mgr + 0x08);
+    bar = tbl >= 0x10000u ? word(tbl) : 0;
+    say("movie[%s]: bar %08lX", label, (unsigned long)bar);
+    if (bar < 0x10000u) return;
+    for (i = 0; i < 0x1B8 / 4; i++) {
+        DWORD p = word(bar + 4 * i), vt;
+        if (p < 0x10000u || p == bar) continue;
+        for (j = 0; j < 2; j++) {
+            DWORD o = j ? word(p + 4) : p, v;
+            if (o < 0x10000u) continue;
+            vt = word(o);
+            if (vt < 0x400000u || vt > 0xE00000u) continue;
+            v = word(vt + 0x2C);
+            if (code_ptr(v) && code_ptr(word(vt + 0x48)))
+                say("movie[%s]: bar+%03lX%s -> obj %08lX vtable %08lX +2C %08lX +48 %08lX", label,
+                    (unsigned long)(4 * i), j ? "+4" : "", (unsigned long)o, (unsigned long)vt,
+                    (unsigned long)v, (unsigned long)word(vt + 0x48));
+        }
+    }
+}
+
 static void state_dump(void) {
     char path[MAX_PATH], name[40];
     DWORD mgr = word(0x00D64E0Cu), off;
@@ -449,8 +505,211 @@ static const char *state_phase(void) {
     return "menu";
 }
 
+/* UI capture (dev build): every Scaleform movie in the game shares one
+   vtable (0xC41CF4); its slot +0x2C sets a path to a value (3 args, ret 12)
+   and slot +0x48 invokes a function (4 args, ret 16). Wrapping both and
+   keeping the latest value per path (and the args of each Invoke) mirrors
+   everything the C++ writes into any screen: menu text, lobby rows,
+   countdowns. overlay.ui lists them (see ui_write). Value layout, as the
+   game's own callers use it: type at +0 (2 bool, 3 number = double at +8,
+   4 string = char* at +8). */
+#define UI_MAX 768
+typedef struct {
+    char key[96];
+    char val[160];
+    DWORD movie;
+    DWORD frame;
+    DWORD count;
+} UiEntry;
+static UiEntry g_ui[UI_MAX];
+static int g_ui_n, g_ui_dirty;
+static DWORD g_ui_movies[64];
+static CRITICAL_SECTION g_ui_cs;
+typedef int(__fastcall *ui_set_fn)(void *, void *, const char *, const void *, int);
+typedef int(__fastcall *ui_inv_fn)(void *, void *, const char *, void *, const void *, int);
+static ui_set_fn g_ui_set_orig;
+static ui_inv_fn g_ui_inv_orig;
+
+static int ui_movie_index(DWORD m) {
+    int i;
+    for (i = 0; i < 64 && g_ui_movies[i]; i++)
+        if (g_ui_movies[i] == m) return i;
+    if (i < 64) g_ui_movies[i] = m;
+    return i;
+}
+
+static void ui_format(const void *v, char *out, size_t cap) {
+    const DWORD *w = (const DWORD *)v;
+    char *c;
+    out[0] = 0;
+    if (!v || IsBadReadPtr(v, 16)) return;
+    switch (w[0] & 0x7F) {
+    case 2: snprintf(out, cap, "%s", w[2] ? "true" : "false"); break;
+    case 3: snprintf(out, cap, "%g", *(const double *)(w + 2)); break;
+    case 4:
+        if (w[2] && !IsBadReadPtr((const void *)(UINT_PTR)w[2], 1)) snprintf(out, cap, "%s", (const char *)(UINT_PTR)w[2]);
+        break;
+    default: snprintf(out, cap, "<type %lu>", (unsigned long)(w[0] & 0x7F));
+    }
+    for (c = out; *c; c++)
+        if (*c == '\n' || *c == '\r') *c = ' ';
+}
+
+static void ui_note(DWORD movie, const char *key, const char *val) {
+    int i;
+    if (!key || IsBadReadPtr(key, 1)) return;
+    EnterCriticalSection(&g_ui_cs);
+    for (i = 0; i < g_ui_n; i++)
+        if (g_ui[i].movie == movie && !strncmp(g_ui[i].key, key, sizeof g_ui[i].key - 1)) break;
+    if (i == g_ui_n) {
+        if (g_ui_n >= UI_MAX) {
+            LeaveCriticalSection(&g_ui_cs);
+            return;
+        }
+        g_ui_n++;
+        memset(&g_ui[i], 0, sizeof g_ui[i]);
+        strncpy(g_ui[i].key, key, sizeof g_ui[i].key - 1);
+        g_ui[i].movie = movie;
+    }
+    if (strncmp(g_ui[i].val, val, sizeof g_ui[i].val - 1)) g_ui_dirty = 1;
+    strncpy(g_ui[i].val, val, sizeof g_ui[i].val - 1);
+    g_ui[i].frame = (DWORD)g_key_frame;
+    g_ui[i].count++;
+    LeaveCriticalSection(&g_ui_cs);
+}
+
+static int __fastcall ui_set_hook(void *self, void *edx, const char *path, const void *value, int type) {
+    char val[160];
+    ui_format(value, val, sizeof val);
+    ui_note((DWORD)(UINT_PTR)self, path, val);
+    return g_ui_set_orig(self, edx, path, value, type);
+}
+
+/* Invoke names whose first argument says which row/slot/item they are
+   for: each gets its own entry instead of overwriting one. */
+static int ui_indexed(const char *name) {
+    return strstr(name, "SetupPlayer") || strstr(name, "VoipStatus") || strstr(name, "SetActive") ||
+           strstr(name, "SetTrack") || strstr(name, "SetNew");
+}
+
+static int __fastcall ui_inv_hook(void *self, void *edx, const char *name, void *ret, const void *args, int n) {
+    char val[160], one[64], key[100], first[40];
+    int i, len = 0, r;
+    val[0] = 0;
+    first[0] = 0;
+    for (i = 0; i < n && i < 6 && args && !IsBadReadPtr(args, (UINT)(16 * (i + 1))); i++) {
+        ui_format((const char *)args + 16 * i, one, sizeof one);
+        if (!i) snprintf(first, sizeof first, "%s", one);
+        len += snprintf(val + len, sizeof val - (size_t)len, "%s%s", i ? " | " : "", one);
+    }
+    r = g_ui_inv_orig(self, edx, name, ret, args, n);
+    if (name && !IsBadReadPtr(name, 1)) {
+        if (strstr(name, "Get") && ret) {
+            ui_format(ret, one, sizeof one);
+            snprintf(val + len, sizeof val - (size_t)len, " => %s", one);
+        }
+        if (ui_indexed(name))
+            snprintf(key, sizeof key, "()%s[%s]", name, first);
+        else
+            snprintf(key, sizeof key, "()%s", name);
+        ui_note((DWORD)(UINT_PTR)self, key, val);
+    }
+    return r;
+}
+
+/* The latest entry for an exact key (any movie), or NULL. */
+static const UiEntry *ui_latest(const char *key) {
+    const UiEntry *best = NULL;
+    int i;
+    for (i = 0; i < g_ui_n; i++)
+        if (!strcmp(g_ui[i].key, key) && (!best || g_ui[i].frame >= best->frame)) best = &g_ui[i];
+    return best;
+}
+
+/* What a lab driver wants without reading overlay.ui: appended to
+   overlay.state. Values are the game's own text keys (TEXT_...) or the
+   literal text it was given. Anything shown can be stale if its movie is
+   gone: ui_frame says when the newest write happened. */
+static int ui_summary(char *out, size_t cap) {
+    static const char *const legend[] = {"A", "B", "X", "Y", "START"};
+    int n = 0, i;
+    const UiEntry *e;
+    char key[120];
+    if (!g_ui_n) return 0;
+    EnterCriticalSection(&g_ui_cs);
+    e = ui_latest("()main.SetTitleText");
+    n += snprintf(out + n, cap - (size_t)n, "title=%s\n", e ? e->val : "");
+    n += snprintf(out + n, cap - (size_t)n, "legend=");
+    for (i = 0; i < 5; i++) {
+        snprintf(key, sizeof key, "main.bar_mc.button%s_mc.text_txt.text", legend[i]);
+        e = ui_latest(key);
+        n += snprintf(out + n, cap - (size_t)n, "%s%s:%s", i ? " | " : "", legend[i], e ? e->val : "");
+    }
+    n += snprintf(out + n, cap - (size_t)n, "\n");
+    e = ui_latest("main.bar_mc.message_mc.message_txt.text");
+    n += snprintf(out + n, cap - (size_t)n, "message=%s\n", e ? e->val : "");
+    e = ui_latest("()_root.theController_mc.GetMenuPosition");
+    n += snprintf(out + n, cap - (size_t)n, "menu_position=%s\n", e ? e->val : "");
+    e = ui_latest("()_root.SetCountdown");
+    n += snprintf(out + n, cap - (size_t)n, "countdown=%s\n", e ? e->val : "");
+    e = ui_latest("()_root.SetEventDetails");
+    n += snprintf(out + n, cap - (size_t)n, "event=%s\n", e ? e->val : "");
+    for (i = 0; i < g_ui_n; i++)
+        if (!strncmp(g_ui[i].key, "()_root.SetupPlayer[", 20) && n + 200 < (int)cap)
+            n += snprintf(out + n, cap - (size_t)n, "player[%s=%s\n", g_ui[i].key + 20, g_ui[i].val);
+    n += snprintf(out + n, cap - (size_t)n, "ui_frame=%lu\n", (unsigned long)g_ui[g_ui_n - 1].frame);
+    LeaveCriticalSection(&g_ui_cs);
+    return n;
+}
+
+static void ui_install(void) {
+    static int done;
+    DWORD *vt = (DWORD *)(UINT_PTR)0x00C41CF4u, old;
+    if (done) return;
+    if (IsBadReadPtr(vt, 0x60) || vt[0x2C / 4] != 0x00991010u || vt[0x48 / 4] != 0x0098D2E0u) return;
+    done = 1;
+    InitializeCriticalSection(&g_ui_cs);
+    g_ui_set_orig = (ui_set_fn)(UINT_PTR)vt[0x2C / 4];
+    g_ui_inv_orig = (ui_inv_fn)(UINT_PTR)vt[0x48 / 4];
+    if (!VirtualProtect(vt, 0x60, PAGE_READWRITE, &old)) {
+        say("ui capture: cannot unprotect the movie vtable");
+        return;
+    }
+    vt[0x2C / 4] = (DWORD)(UINT_PTR)ui_set_hook;
+    vt[0x48 / 4] = (DWORD)(UINT_PTR)ui_inv_hook;
+    VirtualProtect(vt, 0x60, old, &old);
+    say("ui capture: movie setter and invoke wrapped");
+}
+
+/* Writes overlay.ui when something changed: "<movie#> <path> = <value>
+   @<frame> x<count>", in first-seen order. "()name" lines are Invoke calls
+   with their arguments. */
+static void ui_write(void) {
+    static char text[UI_MAX * 300];
+    char tmp[MAX_PATH + 16], path[MAX_PATH];
+    size_t n = 0;
+    int i;
+    FILE *f;
+    if (!g_ui_n || !g_ui_dirty) return;
+    EnterCriticalSection(&g_ui_cs);
+    g_ui_dirty = 0;
+    for (i = 0; i < g_ui_n && n + 320 < sizeof text; i++)
+        n += (size_t)snprintf(text + n, sizeof text - n, "m%d %s = %s @%lu x%lu\n", ui_movie_index(g_ui[i].movie),
+                              g_ui[i].key, g_ui[i].val, (unsigned long)g_ui[i].frame, (unsigned long)g_ui[i].count);
+    LeaveCriticalSection(&g_ui_cs);
+    snprintf(path, sizeof path, "%s\\overlay.ui", g_dir);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    f = fopen(tmp, "wb");
+    if (!f) return;
+    fwrite(text, 1, n, f);
+    fclose(f);
+    MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING);
+}
+
 static void state_write(void) {
-    char path[MAX_PATH], tmp[MAX_PATH], keys[32], text[512];
+    ui_install();
+    ui_write();
+    char path[MAX_PATH], tmp[MAX_PATH], keys[32], text[4096];
     SYSTEMTIME t;
     FILE *f;
     int n;
@@ -470,6 +729,7 @@ static void state_write(void) {
                  t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, g_key_frame, game_has_focus(), state_phase(),
                  g_state_top, g_state_stack, race_active_now() ? "running" : "stopped", keys);
     if (n <= 0 || n >= (int)sizeof text) return;
+    n += ui_summary(text + n, sizeof text - (size_t)n);
     snprintf(path, sizeof path, "%s\\overlay.state", g_dir);
     snprintf(tmp, sizeof tmp, "%s\\overlay.state.tmp", g_dir);
     f = fopen(tmp, "wb");
@@ -581,6 +841,16 @@ static void keys_load(void) {
             strncpy(g_keys[g_key_count].text, line + a + 8, sizeof g_keys[g_key_count].text - 1);
             g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
             g_key_count++;
+        } else if (!strncmp(line + a, "table ", 6)) {
+            g_keys[g_key_count].kind = KEY_TABLE;
+            strncpy(g_keys[g_key_count].text, line + a + 6, sizeof g_keys[g_key_count].text - 1);
+            g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
+            g_key_count++;
+        } else if (!strncmp(line + a, "movie ", 6)) {
+            g_keys[g_key_count].kind = KEY_MOVIE;
+            strncpy(g_keys[g_key_count].text, line + a + 6, sizeof g_keys[g_key_count].text - 1);
+            g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
+            g_key_count++;
         } else if (!strncmp(line + a, "tap ", 4)) {
             const char *p = line + a + 4;
             while (*p == ' ' || *p == '\t') p++;
@@ -644,6 +914,16 @@ void keys_drive(void) {
                 g_waitfor_start = 0;
                 g_key_state = 0;
             }
+            return;
+        }
+        if (c->kind == KEY_MOVIE) {
+            state_movie(c->text);
+            g_key_index++;
+            return;
+        }
+        if (c->kind == KEY_TABLE) {
+            state_table(c->text);
+            g_key_index++;
             return;
         }
         if (c->kind == KEY_REFSCAN) {
