@@ -272,7 +272,10 @@ skip_intro=1      tap A on pad 0 to skip the boot movies (on by default;
                   stopped by your first own input, and after 60 s)
 boot_to_menu=1    pass the title screen's Press Start (on by default,
                   follows skip_intro when unset; stopped by your first own
-                  input or once the main menu is reached)
+                  input or once the main menu is reached). Scripted lab
+                  runs on Proton: with it on, xdotool keys did not move the
+                  menu (the game kept pad 0 as its device); use
+                  boot_to_menu=0 and a held Enter (keydown, 0.25 s, keyup)
 autodrive=0       F11's toggle, kept across runs like units
 ```
 

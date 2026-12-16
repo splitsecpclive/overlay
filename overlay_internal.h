@@ -41,6 +41,8 @@ int race_active_now(void);
 int paste_in_progress(void);
 void paste_drive(void);
 void paste_clipboard(void);
+void paste_text(const char *text);
+void keys_drive(void);
 
 /* bindhook.c */
 void maybe_hook_bind(void);

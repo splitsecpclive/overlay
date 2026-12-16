@@ -4272,6 +4272,9 @@ static void overlay(IDirect3DDevice9 *d) {
     maybe_hook_autodrive();
     if (mask & HOOK_CURSOR) maybe_hook_cursor();
     paste_drive();
+#ifdef OVERLAY_DEV
+    keys_drive();
+#endif
     { /* Log the game's own takeover edges (the hook latches its entry
          flags; see ad_hook_selector). */
         static int game_was;
