@@ -259,6 +259,12 @@ free_cursor=1     outside races the mouse is a normal cursor (visible,
                   uncaptured and not centred by the game, which otherwise
                   locks it in menus too; inside races the game's own
                   capture applies)
+cursorhook=1      the hook behind free_cursor. Off by default under Wine/Proton:
+                  patching any of the game's user32 cursor imports made the
+                  game fault on a null read in its own code ~3 minutes in
+                  (found by bisecting on Proton, 2026-12-14). Set 1 to force.
+                  cursor_mask=<bits> (1 GetCursorPos, 2 SetCursorPos,
+                  4 ShowCursor, 8 SetCapture) narrows which imports it patches
 cursor_idle_ms=2000 hide that cursor over the game window after this long
                   still (0 = off; any move, or leaving the game, brings
                   it back; read once at launch)

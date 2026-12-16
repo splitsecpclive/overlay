@@ -3962,6 +3962,7 @@ static void maybe_hook_cursor(void) {
     static void *const hooks[4] = {(void *)ad_get_cursor_pos, (void *)ad_set_cursor_pos,
                                    (void *)ad_show_cursor, (void *)ad_set_capture};
     static int tried, patched;
+    int cursor_mask;
     BYTE *base;
     IMAGE_DOS_HEADER *dos;
     IMAGE_NT_HEADERS *nt;
@@ -3975,6 +3976,14 @@ static void maybe_hook_cursor(void) {
             say("cursor: free_cursor = 0, the game keeps its menu cursor lock");
             return;
         }
+    }
+    {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        /* Bisect aid: bit k keeps names[k] hooked (1 GetCursorPos, 2 SetCursorPos,
+           4 ShowCursor, 8 SetCapture). */
+        cursor_mask = GetPrivateProfileIntA("overlay", "cursor_mask", 15, path);
+        say("cursor: import mask %d", cursor_mask);
     }
     base = (BYTE *)GetModuleHandleA(NULL);
     dos = (IMAGE_DOS_HEADER *)base;
@@ -3997,7 +4006,7 @@ static void maybe_hook_cursor(void) {
             name = (const char *)base + ot->u1.AddressOfData + 2; /* skip the hint */
             for (k = 0; k < 4; k++) {
                 DWORD old;
-                if (strcmp(name, names[k]) || g_cursor_slots[k] ||
+                if (!(cursor_mask & (1 << k)) || strcmp(name, names[k]) || g_cursor_slots[k] ||
                     ft->u1.Function == (UINT_PTR)hooks[k])
                     continue;
                 if (!VirtualProtect(&ft->u1.Function, sizeof ft->u1.Function, PAGE_READWRITE, &old))
@@ -4237,7 +4246,15 @@ static int hook_mask(void) {
         if (GetPrivateProfileIntA("overlay", "hooks", 1, path)) {
             if (GetPrivateProfileIntA("overlay", "bindhook", 1, path)) mask |= HOOK_BIND;
             if (GetPrivateProfileIntA("overlay", "boothook", 1, path)) mask |= HOOK_BOOT;
-            if (GetPrivateProfileIntA("overlay", "cursorhook", 1, path)) mask |= HOOK_CURSOR;
+            /* Live 2026-12-14 bisect on Wine/Proton (ThinkPad and VM2): patching
+               any one of the game's user32 cursor imports (GetCursorPos alone,
+               SetCursorPos alone) makes the game fault on a null read in its own
+               code ~3 minutes in, after the boot playlist; mask 0 (hook code
+               loaded, nothing patched) and every other hook stay clean. Default
+               the cursor hook off under Wine; cursorhook=1 forces it on. */
+            HMODULE nt = GetModuleHandleA("ntdll.dll");
+            int wine = nt && GetProcAddress(nt, "wine_get_version") != NULL;
+            if (GetPrivateProfileIntA("overlay", "cursorhook", wine ? 0 : 1, path)) mask |= HOOK_CURSOR;
         }
         say("hooks: mask bind=%d boot=%d cursor=%d", !!(mask & HOOK_BIND),
             !!(mask & HOOK_BOOT), !!(mask & HOOK_CURSOR));
