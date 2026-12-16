@@ -236,10 +236,11 @@ int paste_in_progress(void) {
 
 #ifdef OVERLAY_DEV
 /* Lab-only file-driven key script (overlay.keys next to the DLL). One
-   command per line: `tap Key`, `type Text`, `wait MS`, `waitfor MS Screen`. Keys are held for
-   300 ms and spaced 900 ms, through the same SendInput path as the login
-   paste, so it reaches the game where external injection does not. */
-enum { KEY_WAIT, KEY_TAP, KEY_TYPE, KEY_WAITFOR, KEY_DUMP, KEY_SCAN, KEY_REFSCAN, KEY_TABLE, KEY_MOVIE };
+   command per line: `tap Key`, `type Text`, `wait MS`, `waitfor MS Screen`,
+   `goto Target [timeout_ms]`. Keys are held for 300 ms and spaced 900 ms,
+   through the same SendInput path as the login paste, so it reaches the
+   game where external injection does not. */
+enum { KEY_WAIT, KEY_TAP, KEY_TYPE, KEY_WAITFOR, KEY_DUMP, KEY_SCAN, KEY_REFSCAN, KEY_TABLE, KEY_MOVIE, KEY_GOTO };
 typedef struct {
     int kind;
     WORD vk;
@@ -531,10 +532,21 @@ static void menu_scan(void) {
     }
 }
 
+/* Owner pointer of the active screen's live cDynamicMenu config.  Most
+   screens own theirs directly (config +4 = screen).  cNewQuickPlay
+   (0xBAFD34) embeds two menu components: +0x1B0 for the game-mode menu
+   (state +0x240 == 0) and +0x140 for the track menu (state == 1); their
+   configs point at those member addresses.  The front-end manager's
+   layer table still names the screen at +0x94. */
+static DWORD menu_owner_for(DWORD active) {
+    if (word(active) == 0x00BAFD34u) return active + (word(active + 0x240u) ? 0x140u : 0x1B0u);
+    return active;
+}
+
 /* Index of the highlighted item on the active 3D menu, or -1.  *count is
    the menu's item count when known. */
 static int menu_read(int *count) {
-    DWORD fm, tbl, stk, scnt, id, active;
+    DWORD fm, tbl, stk, scnt, id, active, want;
     int attempt, i;
     *count = 0;
     fm = word(0x00D64E04u);
@@ -547,14 +559,24 @@ static int menu_read(int *count) {
     if (id >= 0x40) return -1;
     active = word(tbl + id * 0x98 + 0x94);
     if (active < 0x10000u) return -1;
+    want = menu_owner_for(active);
     for (attempt = 0; attempt < 2; attempt++) {
-        int stale = 0;
+        int stale = 0, found = 0, solo = -1, solo_n = 0;
         for (i = 0; i < g_menu_n; i++) {
-            DWORD o, cfg, val, qn, arr;
-            if (g_menus[i].owner != active) continue;
+            DWORD o, cfg, val, qn, arr, owner = g_menus[i].owner;
+            if (owner != want) {
+                /* Fall back to a single menu owned by an embedded member
+                   for screen classes not listed in menu_owner_for. */
+                if (owner > active && owner < active + 0x400u) {
+                    solo = i;
+                    solo_n++;
+                }
+                continue;
+            }
+            found = 1;
             o = g_menus[i].obj;
             cfg = g_menus[i].cfg;
-            if (word(o) != 0x00BABBB4u || word(o + 0x88) != cfg || word(cfg + 4) != active) {
+            if (word(o) != 0x00BABBB4u || word(o + 0x88) != cfg || word(cfg + 4) != owner) {
                 stale = 1;
                 break;
             }
@@ -565,9 +587,22 @@ static int menu_read(int *count) {
             *count = (int)word(o + 0x7c);
             return (int)val;
         }
+        if (!found && solo_n == 1 && want == active) {
+            DWORD o = g_menus[solo].obj, cfg = g_menus[solo].cfg, val, qn, arr, owner = g_menus[solo].owner;
+            if (word(o) == 0x00BABBB4u && word(o + 0x88) == cfg && word(cfg + 4) == owner) {
+                qn = word(o + 0x60);
+                arr = word(o + 0x64);
+                if (qn > 0 && qn <= 3 && arr >= 0x10000u) val = word(arr + 4 * (qn - 1));
+                else val = word(o + 0x58);
+                *count = (int)word(o + 0x7c);
+                return (int)val;
+            }
+            stale = 1;
+        }
         if (attempt == 0 && (stale || g_menu_n == 0 || active != g_menu_scanned_for)) {
             menu_scan();
             g_menu_scanned_for = active;
+            want = menu_owner_for(active);
             continue;
         }
         break;
@@ -609,6 +644,7 @@ static UiEntry g_ui[UI_MAX];
 static int g_ui_n, g_ui_dirty;
 static DWORD g_ui_movies[64];
 static CRITICAL_SECTION g_ui_cs;
+static int g_ui_cs_ready;
 typedef int(__fastcall *ui_set_fn)(void *, void *, const char *, const void *, int);
 typedef int(__fastcall *ui_inv_fn)(void *, void *, const char *, void *, const void *, int);
 static ui_set_fn g_ui_set_orig;
@@ -763,6 +799,7 @@ static void ui_install(void) {
     if (IsBadReadPtr(vt, 0x60) || vt[0x2C / 4] != 0x00991010u || vt[0x48 / 4] != 0x0098D2E0u) return;
     done = 1;
     InitializeCriticalSection(&g_ui_cs);
+    g_ui_cs_ready = 1;
     g_ui_set_orig = (ui_set_fn)(UINT_PTR)vt[0x2C / 4];
     g_ui_inv_orig = (ui_inv_fn)(UINT_PTR)vt[0x48 / 4];
     if (!VirtualProtect(vt, 0x60, PAGE_READWRITE, &old)) {
@@ -800,10 +837,13 @@ static void ui_write(void) {
     MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING);
 }
 
+static void nav_layers_text(char *out, size_t cap);
+static int nav_append_state(char *out, size_t cap);
+
 static void state_write(void) {
     ui_install();
     ui_write();
-    char path[MAX_PATH], tmp[MAX_PATH], keys[32], text[4096];
+    char path[MAX_PATH], tmp[MAX_PATH], keys[32], layers[80], text[4096];
     SYSTEMTIME t;
     FILE *f;
     int n;
@@ -817,13 +857,16 @@ static void state_write(void) {
         strcpy(keys, "idle");
     else
         snprintf(keys, sizeof keys, "%d/%d", g_key_index, g_key_count);
+    nav_layers_text(layers, sizeof layers);
     GetLocalTime(&t);
     n = snprintf(text, sizeof text,
-                 "time=%02d:%02d:%02d.%03d\nframe=%d\nfocus=%d\nphase=%s\nscreen=%s\nstack=%s\nrace=%s\nkeys=%s\n",
+                 "time=%02d:%02d:%02d.%03d\nframe=%d\nfocus=%d\nphase=%s\nscreen=%s\nstack=%s\nlayers=%s\nrace=%s\nkeys=%s\n",
                  t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, g_key_frame, game_has_focus(), state_phase(),
-                 g_state_top, g_state_stack, race_active_now() ? "running" : "stopped", keys);
+                 g_state_top, g_state_stack, layers, race_active_now() ? "running" : "stopped", keys);
     if (n <= 0 || n >= (int)sizeof text) return;
     n += ui_summary(text + n, sizeof text - (size_t)n);
+    if (n < 0 || n >= (int)sizeof text - 128) return;
+    n += nav_append_state(text + n, sizeof text - (size_t)n);
     snprintf(path, sizeof path, "%s\\overlay.state", g_dir);
     snprintf(tmp, sizeof tmp, "%s\\overlay.state.tmp", g_dir);
     f = fopen(tmp, "wb");
@@ -857,6 +900,7 @@ static WORD keys_vk(const char *s) {
     if (!_stricmp(s, "Tab")) return VK_TAB;
     if (!_stricmp(s, "Backspace") || !_stricmp(s, "Back")) return VK_BACK;
     if (!_stricmp(s, "Delete")) return VK_DELETE;
+    if (!_stricmp(s, "End") || !_stricmp(s, "Start")) return VK_END;
     if (!_stricmp(s, "F11")) return VK_F11;
     if (s[0] && !s[1]) return (WORD)toupper((unsigned char)s[0]);
     if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) return (WORD)strtoul(s + 2, NULL, 16);
@@ -878,6 +922,552 @@ static void keys_send(WORD vk, int up) {
         in.ki.wScan = sc;
     }
     SendInput(1, &in, sizeof in);
+}
+
+/* ---- Menu navigation (dev build) --------------------------------------- */
+
+/* `goto <target> [timeout_ms]` in overlay.keys resolves the shortest route
+   over the small graph of front-end screens below and drives it in-process:
+   menu items are reached with closed-loop Left/Right taps (the highlighted
+   index is read every frame) and each step waits for the destination screen
+   from the layer manager, so no round trip to the lab driver or fixed sleeps
+   are needed.  overlay.state gains layers=, at=, nav=, nav_target=,
+   nav_route=, nav_step= and nav_message=; overlay.log logs each step. */
+
+#define NAV_MAX_STEPS 16
+#define NAV_MAX_NODES 40
+#define NAV_HOLD_MS 300
+#define NAV_GAP_MS 350
+#define NAV_SEL_MS 2500
+#define NAV_READY_MS 8000
+#define NAV_TIMEOUT_DEFAULT 90000
+
+enum { NAV_KIND_KEY, NAV_KIND_ITEM };
+typedef struct {
+    const char *from, *to;
+    int kind;
+    DWORD arg;      /* virtual key or 0-based menu item index */
+    DWORD wait_ms;  /* screen-transition timeout for this step */
+} NavEdge;
+
+static const NavEdge g_nav_edges[] = {
+    /* title */
+    {"title", "main", NAV_KIND_KEY, VK_RETURN, 30000},
+    /* main menu items (0 season, 1 quick play, 2 online, 4 profile,
+       6 options, 7 controls, 8 more) */
+    {"main", "episode", NAV_KIND_ITEM, 0, 20000},
+    {"main", "mode", NAV_KIND_ITEM, 1, 20000},
+    {"main", "online", NAV_KIND_ITEM, 2, 25000},
+    {"main", "profile", NAV_KIND_ITEM, 4, 15000},
+    {"main", "options", NAV_KIND_ITEM, 6, 15000},
+    {"main", "controls", NAV_KIND_ITEM, 7, 15000},
+    {"main", "more", NAV_KIND_ITEM, 8, 15000},
+    {"episode", "main", NAV_KIND_KEY, VK_ESCAPE, 10000},
+    {"profile", "main", NAV_KIND_KEY, VK_ESCAPE, 10000},
+    {"options", "main", NAV_KIND_KEY, VK_ESCAPE, 10000},
+    {"controls", "main", NAV_KIND_KEY, VK_ESCAPE, 10000},
+    {"more", "main", NAV_KIND_KEY, VK_ESCAPE, 10000},
+    /* online menu (0 public, 1 private, 2 invitations) */
+    {"online", "main", NAV_KIND_KEY, VK_ESCAPE, 10000},
+    {"online", "mode-public", NAV_KIND_ITEM, 0, 15000},
+    {"online", "mode-private", NAV_KIND_ITEM, 1, 15000},
+    {"online", "invites", NAV_KIND_ITEM, 2, 15000},
+    {"invites", "online", NAV_KIND_KEY, VK_ESCAPE, 10000},
+    /* game-mode screen (layer 10, state +0x240 == 0) and its lobby */
+    {"mode-public", "lobby-public-race", NAV_KIND_ITEM, 0, 20000},
+    {"mode-public", "lobby-public-survival", NAV_KIND_ITEM, 1, 20000},
+    {"mode-public", "lobby-public-elimination", NAV_KIND_ITEM, 2, 20000},
+    {"mode-private", "lobby-private-race", NAV_KIND_ITEM, 0, 20000},
+    {"mode-private", "lobby-private-survival", NAV_KIND_ITEM, 1, 20000},
+    {"mode-private", "lobby-private-elimination", NAV_KIND_ITEM, 2, 20000},
+    {"mode", "track", NAV_KIND_ITEM, 0, 15000},
+    {"track", "race", NAV_KIND_ITEM, 0, 90000},
+    {"lobby-public-race", "race", NAV_KIND_KEY, VK_END, 90000},
+    {"lobby-public-survival", "race", NAV_KIND_KEY, VK_END, 90000},
+    {"lobby-public-elimination", "race", NAV_KIND_KEY, VK_END, 90000},
+    {"lobby-private-race", "race", NAV_KIND_KEY, VK_END, 90000},
+    {"lobby-private-survival", "race", NAV_KIND_KEY, VK_END, 90000},
+    {"lobby-private-elimination", "race", NAV_KIND_KEY, VK_END, 90000},
+    {"lobby-public", "race", NAV_KIND_KEY, VK_END, 90000},
+    {"lobby-private", "race", NAV_KIND_KEY, VK_END, 90000},
+    {"race", "paused", NAV_KIND_KEY, VK_ESCAPE, 20000},
+    {"paused", "race", NAV_KIND_KEY, VK_ESCAPE, 15000},
+};
+
+static int nav_layers_read(DWORD *ids, int max) {
+    DWORD fm = word(0x00D64E04u), n, arr;
+    int i;
+    if (fm < 0x10000u) return 0;
+    n = word(fm + 0x24);
+    arr = word(fm + 0x28);
+    if (!arr || n > (DWORD)max) n = (DWORD)max;
+    if (n > 16) n = 16;
+    for (i = 0; i < (int)n; i++) ids[i] = word(arr + 4u * (DWORD)i);
+    return (int)n;
+}
+
+static void nav_layers_text(char *out, size_t cap) {
+    DWORD ids[16];
+    int n = nav_layers_read(ids, 16), i, len = 0;
+    if (!cap) return;
+    out[0] = 0;
+    for (i = 0; i < n && len < (int)cap - 12; i++)
+        len += snprintf(out + len, cap - (size_t)len, "%s%lu", i ? "," : "", (unsigned long)ids[i]);
+}
+
+static DWORD nav_active_object(void) {
+    DWORD fm = word(0x00D64E04u), scnt, stk, tbl, id;
+    if (fm < 0x10000u) return 0;
+    scnt = word(fm + 0x24);
+    stk = word(fm + 0x28);
+    tbl = word(fm + 0x04);
+    if (scnt < 1 || scnt > 16 || stk < 0x10000u || tbl < 0x10000u) return 0;
+    id = word(stk + 4 * (scnt - 1));
+    if (id >= 0x40) return 0;
+    return word(tbl + id * 0x98 + 0x94);
+}
+
+static int nav_has_ci(const char *hay, const char *needle) {
+    size_t nl = strlen(needle), i;
+    if (!nl) return 1;
+    for (; *hay; hay++) {
+        for (i = 0; i < nl; i++) {
+            unsigned char a = (unsigned char)hay[i], b = (unsigned char)needle[i];
+            if (!a) break;
+            if (tolower(a) != tolower(b)) break;
+        }
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+static void nav_title_copy(char *out, size_t cap) {
+    const UiEntry *e = NULL;
+    if (!cap) return;
+    out[0] = 0;
+    if (g_ui_cs_ready) EnterCriticalSection(&g_ui_cs);
+    if (g_ui_n) e = ui_latest("()main.SetTitleText");
+    if (e) {
+        strncpy(out, e->val, cap - 1);
+        out[cap - 1] = 0;
+    }
+    if (g_ui_cs_ready) LeaveCriticalSection(&g_ui_cs);
+}
+
+/* Canonical name of the screen the game is on now. */
+static const char *nav_at_screen(void) {
+    DWORD ids[16], obj = 0, top = 0;
+    int n;
+    char title[160];
+    state_read_stack();
+    n = nav_layers_read(ids, 16);
+    if (n > 0) top = ids[n - 1];
+    if (state_has("pause")) return "paused";
+    if (race_active_now()) return "race";
+    if (state_has("createsave")) return "createsave";
+    if (state_has("onlineprofile") || state_has("signin") || state_has("profilecreation")) return "signin";
+    if (state_has("fe_press_start")) return "title";
+    if (!g_state_stack[0]) return "loading";
+    nav_title_copy(title, sizeof title);
+    obj = nav_active_object();
+    switch (top) {
+    case 7:
+    case 8:
+        return "title";
+    case 9:
+        return "main";
+    case 10:
+        if (obj && word(obj) == 0x00BAFD34u) {
+            DWORD gs = word(0x00D6EE78u);
+            if (word(obj + 0x240u) == 1u) return "track";
+            if (gs == 6u) return "mode-public";
+            if (gs == 7u) return "mode-private";
+            return "mode";
+        }
+        if (nav_has_ci(title, "CHOOSE_TRACK")) return "track";
+        return "mode";
+    case 13:
+        return "credits";
+    case 15:
+        return "leaderboards";
+    case 16:
+        return "decals";
+    case 27:
+        return "online";
+    case 28:
+        return "more";
+    case 29:
+        return "stats";
+    case 30:
+        return "options";
+    case 36:
+        return "profile";
+    case 40:
+        return "invites";
+    case 41:
+        return "friends";
+    case 45:
+        return "vehicle";
+    case 46:
+        if (nav_has_ci(title, "PUBLIC") || nav_has_ci(title, "PRIVATE")) {
+            int pub = nav_has_ci(title, "PUBLIC");
+            if (nav_has_ci(title, "RACE")) return pub ? "lobby-public-race" : "lobby-private-race";
+            if (nav_has_ci(title, "SURVIVAL")) return pub ? "lobby-public-survival" : "lobby-private-survival";
+            if (nav_has_ci(title, "ELIMINATION")) return pub ? "lobby-public-elimination" : "lobby-private-elimination";
+            return pub ? "lobby-public" : "lobby-private";
+        }
+        return "lobby";
+    case 47:
+        return "popup";
+    case 48:
+        return "create";
+    case 49:
+        return "quickmatch";
+    case 54:
+        return "episode";
+    case 55:
+        return "event";
+    case 56:
+        return "controls";
+    default:
+        break;
+    }
+    if (nav_has_ci(title, "MAIN_MENU")) return "main";
+    if (nav_has_ci(title, "ONLINE_PLAY")) return "online";
+    if (nav_has_ci(title, "LOBBY")) return "lobby";
+    return "unknown";
+}
+
+/* Friendly aliases accepted by goto. */
+static const char *nav_canon(const char *t) {
+    static const struct { const char *alias, *canon; } aliases[] = {
+        {"menu", "main"}, {"main-menu", "main"}, {"mainmenu", "main"},
+        {"online-menu", "online"}, {"online-play", "online"},
+        {"public-mode", "mode-public"}, {"private-mode", "mode-private"},
+        {"quick-play", "mode"}, {"quickplay", "mode"},
+        {"public-lobby", "lobby-public"}, {"private-lobby", "lobby-private"},
+        {"public-lobby-race", "lobby-public-race"}, {"public-lobby-survival", "lobby-public-survival"},
+        {"public-lobby-elimination", "lobby-public-elimination"},
+        {"private-lobby-race", "lobby-private-race"}, {"private-lobby-survival", "lobby-private-survival"},
+        {"private-lobby-elimination", "lobby-private-elimination"},
+        {"public-race", "lobby-public-race"}, {"public-survival", "lobby-public-survival"},
+        {"public-elimination", "lobby-public-elimination"},
+        {"private-race", "lobby-private-race"}, {"private-survival", "lobby-private-survival"},
+        {"private-elimination", "lobby-private-elimination"},
+        {"pause", "paused"}, {"pause-menu", "paused"},
+        {"invitations", "invites"}, {"friends-list", "friends"},
+        {"start", "title"}, {"press-start", "title"},
+        {"season", "episode"},
+    };
+    size_t i;
+    for (i = 0; i < sizeof aliases / sizeof aliases[0]; i++)
+        if (!_stricmp(t, aliases[i].alias)) return aliases[i].canon;
+    return t;
+}
+
+static const char *nav_key_name(DWORD vk) {
+    switch (vk) {
+    case VK_RETURN: return "Return";
+    case VK_ESCAPE: return "Escape";
+    case VK_RIGHT: return "Right";
+    case VK_LEFT: return "Left";
+    case VK_END: return "End";
+    default: return "key";
+    }
+}
+
+enum { NAV_ST_IDLE, NAV_ST_RUNNING, NAV_ST_REACHED, NAV_ST_FAILED };
+static int g_nav_status = NAV_ST_IDLE;
+static char g_nav_target[40], g_nav_route[400], g_nav_step[24], g_nav_message[160];
+static const char *g_nav_start_at = "?";
+static const NavEdge *g_nav_plan[NAV_MAX_STEPS];
+static int g_nav_edge_n, g_nav_edge_i;
+static DWORD g_nav_start_ms, g_nav_deadline;
+static int g_nav_phase, g_nav_pending, g_nav_sel_prev, g_nav_sel_retry, g_nav_retries;
+static WORD g_nav_vk;
+static DWORD g_nav_hold_until, g_nav_wait_until, g_nav_next_tap, g_nav_key_ms;
+static int g_nav_taps;
+
+enum { NAV_PH_EDGE, NAV_PH_MENU, NAV_PH_HOLD, NAV_PH_WAIT_SEL, NAV_PH_WAIT_TRANS };
+
+static void nav_fail(const char *msg) {
+    g_nav_status = NAV_ST_FAILED;
+    snprintf(g_nav_message, sizeof g_nav_message, "%s", msg);
+    say("nav: failed: %s (target %s at step %s, at %s)", msg, g_nav_target, g_nav_step, nav_at_screen());
+}
+
+static int nav_append_state(char *out, size_t cap) {
+    static const char *const names[] = {"idle", "running", "reached", "failed"};
+    int st = (int)g_nav_status;
+    if (st < 0 || st > 3) st = 0;
+    return snprintf(out, cap,
+                    "at=%s\nnav=%s\nnav_target=%s\nnav_route=%s\nnav_step=%s\nnav_message=%s\n",
+                    nav_at_screen(), names[st], g_nav_target, g_nav_route, g_nav_step, g_nav_message);
+}
+
+/* A goto target names one node, or a family: lobby-public accepts every
+   public lobby variant, lobby every lobby. */
+static int nav_target_match(const char *node, const char *target) {
+    if (!_stricmp(node, target)) return 1;
+    if (!_stricmp(target, "lobby") && !_strnicmp(node, "lobby-", 6)) return 1;
+    if (!_stricmp(target, "lobby-public") && !_strnicmp(node, "lobby-public", 12)) return 1;
+    if (!_stricmp(target, "lobby-private") && !_strnicmp(node, "lobby-private", 13)) return 1;
+    return 0;
+}
+
+static void nav_start(const char *target_arg, DWORD timeout_ms) {
+    const char *nodes[NAV_MAX_NODES];
+    int prev[NAV_MAX_NODES], pedge[NAV_MAX_NODES], queue[NAV_MAX_NODES];
+    const char *target = nav_canon(target_arg);
+    const char *at;
+    int nn = 0, start = -1, goal = -1, qh = 0, qt = 0, i, e, n = 0, rev_edges[NAV_MAX_STEPS], rev_n = 0, known = 0;
+    DWORD now = GetTickCount();
+    state_read_stack();
+    at = nav_at_screen();
+    g_nav_start_at = at;
+    g_nav_edge_i = g_nav_edge_n = 0;
+    g_nav_taps = 0;
+    g_nav_plan[0] = NULL;
+    g_nav_target[0] = g_nav_route[0] = g_nav_step[0] = g_nav_message[0] = 0;
+    g_nav_status = NAV_ST_RUNNING;
+    g_nav_start_ms = now;
+    if (!timeout_ms) timeout_ms = NAV_TIMEOUT_DEFAULT;
+    g_nav_deadline = now + timeout_ms;
+    snprintf(g_nav_target, sizeof g_nav_target, "%s", target);
+    if (nav_target_match(at, target)) {
+        g_nav_status = NAV_ST_REACHED;
+        snprintf(g_nav_route, sizeof g_nav_route, "%s", at);
+        snprintf(g_nav_step, sizeof g_nav_step, "0/0");
+        snprintf(g_nav_message, sizeof g_nav_message, "already there");
+        say("nav: goto %s: already at %s", target, at);
+        return;
+    }
+    for (i = 0; i < (int)(sizeof g_nav_edges / sizeof g_nav_edges[0]); i++) {
+        const char *ends[2];
+        int k;
+        ends[0] = g_nav_edges[i].from;
+        ends[1] = g_nav_edges[i].to;
+        for (k = 0; k < 2; k++) {
+            int found = 0;
+            for (e = 0; e < nn; e++)
+                if (!_stricmp(nodes[e], ends[k])) found = 1;
+            if (!found && nn < NAV_MAX_NODES) nodes[nn++] = ends[k];
+        }
+    }
+    for (e = 0; e < nn; e++) {
+        if (!_stricmp(nodes[e], at)) start = e;
+        if (nav_target_match(nodes[e], target)) known = 1;
+    }
+    if (!known) {
+        g_nav_status = NAV_ST_FAILED;
+        snprintf(g_nav_route, sizeof g_nav_route, "%s", at);
+        snprintf(g_nav_message, sizeof g_nav_message, "unknown target");
+        say("nav: unknown target \"%s\"", target_arg);
+        return;
+    }
+    if (start < 0) {
+        g_nav_status = NAV_ST_FAILED;
+        snprintf(g_nav_route, sizeof g_nav_route, "%s", at);
+        snprintf(g_nav_message, sizeof g_nav_message, "no route from %s (not a menu screen)", at);
+        say("nav: no route from %s to %s", at, target);
+        return;
+    }
+    for (i = 0; i < nn; i++) prev[i] = -1;
+    prev[start] = -2;
+    queue[qt++] = start;
+    while (qh < qt) {
+        int u = queue[qh++];
+        if (nav_target_match(nodes[u], target)) {
+            goal = u;
+            break;
+        }
+        for (i = 0; i < (int)(sizeof g_nav_edges / sizeof g_nav_edges[0]); i++) {
+            int v;
+            if (_stricmp(g_nav_edges[i].from, nodes[u])) continue;
+            for (v = 0; v < nn; v++)
+                if (!_stricmp(nodes[v], g_nav_edges[i].to)) break;
+            if (v < nn && prev[v] == -1) {
+                prev[v] = u;
+                pedge[v] = i;
+                queue[qt++] = v;
+            }
+        }
+    }
+    if (goal < 0) {
+        g_nav_status = NAV_ST_FAILED;
+        snprintf(g_nav_route, sizeof g_nav_route, "%s", at);
+        snprintf(g_nav_message, sizeof g_nav_message, "no route");
+        say("nav: no route from %s to %s", at, target);
+        return;
+    }
+    for (i = goal; prev[i] >= 0; i = prev[i])
+        if (rev_n < NAV_MAX_STEPS) rev_edges[rev_n++] = pedge[i];
+    if (rev_n > NAV_MAX_STEPS) rev_n = NAV_MAX_STEPS;
+    for (i = 0; i < rev_n; i++) g_nav_plan[i] = &g_nav_edges[rev_edges[rev_n - 1 - i]];
+    g_nav_edge_n = rev_n;
+    /* route string: at > each edge destination */
+    n = snprintf(g_nav_route, sizeof g_nav_route, "%s", at);
+    for (i = 0; i < g_nav_edge_n && n < (int)sizeof g_nav_route - 8; i++)
+        n += snprintf(g_nav_route + n, sizeof g_nav_route - (size_t)n, ">%s", g_nav_plan[i]->to);
+    snprintf(g_nav_step, sizeof g_nav_step, "0/%d", g_nav_edge_n);
+    g_nav_phase = NAV_PH_EDGE;
+    say("nav: goto %s from %s route: %s", target, at, g_nav_route);
+}
+
+static void nav_drive(void) {
+    DWORD now = GetTickCount();
+    if (g_nav_status != NAV_ST_RUNNING) return;
+    if ((LONG)(now - g_nav_deadline) >= 0) {
+        char msg[120];
+        snprintf(msg, sizeof msg, "timeout at step %s (at %s)", g_nav_step, nav_at_screen());
+        nav_fail(msg);
+        return;
+    }
+    if (g_nav_phase == NAV_PH_EDGE) {
+        const NavEdge *e = g_nav_plan[g_nav_edge_i];
+        snprintf(g_nav_step, sizeof g_nav_step, "%d/%d", g_nav_edge_i + 1, g_nav_edge_n);
+        g_nav_retries = 0;
+        if (e->kind == NAV_KIND_KEY) {
+            if (!game_has_focus()) return;
+            say("nav: step %d/%d %s -> %s: tap %s", g_nav_edge_i + 1, g_nav_edge_n, e->from, e->to, nav_key_name(e->arg));
+            g_nav_vk = (WORD)e->arg;
+            g_nav_pending = 0;
+            g_nav_taps++;
+            keys_send(g_nav_vk, 0);
+            g_nav_key_ms = now;
+            g_nav_hold_until = now + NAV_HOLD_MS;
+            g_nav_next_tap = now + NAV_HOLD_MS + NAV_GAP_MS;
+            g_nav_phase = NAV_PH_HOLD;
+            return;
+        }
+        g_nav_sel_retry = 0;
+        g_nav_wait_until = now + NAV_READY_MS;
+        g_nav_phase = NAV_PH_MENU;
+        return;
+    }
+    if (g_nav_phase == NAV_PH_MENU) {
+        const NavEdge *e = g_nav_plan[g_nav_edge_i];
+        int cnt = 0, sel;
+        if (!game_has_focus()) return;
+        sel = menu_read(&cnt);
+        if (sel < 0 || cnt <= (int)e->arg) {
+            if ((LONG)(now - g_nav_wait_until) >= 0) {
+                char msg[120];
+                snprintf(msg, sizeof msg, "menu not ready at %s (sel %d, count %d)", e->from, sel, cnt);
+                nav_fail(msg);
+            }
+            return;
+        }
+        if ((LONG)(now - g_nav_next_tap) < 0) return;
+        if (sel == (int)e->arg) {
+            say("nav: step %d/%d %s -> %s: select item %d/%d, tap Return", g_nav_edge_i + 1, g_nav_edge_n,
+                e->from, e->to, sel, cnt);
+            g_nav_vk = VK_RETURN;
+            g_nav_pending = 0;
+            g_nav_taps++;
+            keys_send(g_nav_vk, 0);
+            g_nav_key_ms = now;
+            g_nav_hold_until = now + NAV_HOLD_MS;
+            g_nav_next_tap = now + NAV_HOLD_MS + NAV_GAP_MS;
+            g_nav_phase = NAV_PH_HOLD;
+            return;
+        }
+        g_nav_pending = 1;
+        g_nav_sel_prev = sel;
+        g_nav_vk = sel < (int)e->arg ? VK_RIGHT : VK_LEFT;
+        say("nav: step %d/%d %s -> %s: %s (selection %d, want %d of %d)", g_nav_edge_i + 1, g_nav_edge_n,
+            e->from, e->to, nav_key_name(g_nav_vk), sel, e->arg, cnt);
+        g_nav_taps++;
+        keys_send(g_nav_vk, 0);
+        g_nav_key_ms = now;
+        g_nav_hold_until = now + NAV_HOLD_MS;
+        g_nav_next_tap = now + NAV_HOLD_MS + NAV_GAP_MS;
+        g_nav_phase = NAV_PH_HOLD;
+        return;
+    }
+    if (g_nav_phase == NAV_PH_HOLD) {
+        if ((LONG)(now - g_nav_hold_until) < 0) return;
+        keys_send(g_nav_vk, 1);
+        if (g_nav_pending == 1) {
+            g_nav_phase = NAV_PH_WAIT_SEL;
+            g_nav_wait_until = now + NAV_SEL_MS;
+        } else {
+            const NavEdge *e = g_nav_plan[g_nav_edge_i];
+            g_nav_phase = NAV_PH_WAIT_TRANS;
+            g_nav_wait_until = now + e->wait_ms;
+            g_nav_pending = 0;
+        }
+        return;
+    }
+    if (g_nav_phase == NAV_PH_WAIT_SEL) {
+        int cnt = 0, sel = menu_read(&cnt);
+        if (sel >= 0 && sel != g_nav_sel_prev) {
+            g_nav_sel_retry = 0;
+            g_nav_pending = 0;
+            g_nav_wait_until = now + NAV_READY_MS;
+            g_nav_phase = NAV_PH_MENU;
+            return;
+        }
+        if ((LONG)(now - g_nav_wait_until) >= 0) {
+            if (g_nav_sel_retry < 1 && game_has_focus()) {
+                g_nav_sel_retry++;
+                say("nav: selection did not move from %d; retapping %s", g_nav_sel_prev, nav_key_name(g_nav_vk));
+                g_nav_taps++;
+                keys_send(g_nav_vk, 0);
+                g_nav_key_ms = now;
+                g_nav_hold_until = now + NAV_HOLD_MS;
+                g_nav_next_tap = now + NAV_HOLD_MS + NAV_GAP_MS;
+                g_nav_phase = NAV_PH_HOLD;
+            } else {
+                char msg[120];
+                snprintf(msg, sizeof msg, "selection stuck at %d (at %s)", g_nav_sel_prev, nav_at_screen());
+                nav_fail(msg);
+            }
+        }
+        return;
+    }
+    if (g_nav_phase == NAV_PH_WAIT_TRANS) {
+        const NavEdge *e = g_nav_plan[g_nav_edge_i];
+        const char *at = nav_at_screen();
+        if (!strcmp(at, e->to)) {
+            g_nav_edge_i++;
+            if (g_nav_edge_i >= g_nav_edge_n) {
+                g_nav_status = NAV_ST_REACHED;
+                snprintf(g_nav_step, sizeof g_nav_step, "%d/%d", g_nav_edge_n, g_nav_edge_n);
+                snprintf(g_nav_message, sizeof g_nav_message, "reached");
+                say("nav: reached %s from %s in %lu ms, %d taps, route %s", g_nav_target, g_nav_start_at,
+                    (unsigned long)(now - g_nav_start_ms), g_nav_taps, g_nav_route);
+            } else {
+                say("nav: step %d/%d reached %s after %lu ms", g_nav_edge_i, g_nav_edge_n, e->to,
+                    (unsigned long)(now - g_nav_start_ms));
+                g_nav_phase = NAV_PH_EDGE;
+            }
+            return;
+        }
+        /* A confirm can be swallowed while the just-opened menu is still
+           loading (the same way a selection key can).  Retry the Return on
+           an item edge while the game still reports the source screen. */
+        if (e->kind == NAV_KIND_ITEM && !strcmp(at, e->from) && g_nav_retries < 5 &&
+            (DWORD)(now - g_nav_key_ms) >= 2500u && game_has_focus()) {
+            g_nav_retries++;
+            say("nav: still at %s after Return; retapping Return", at);
+            g_nav_vk = VK_RETURN;
+            g_nav_pending = 0;
+            g_nav_taps++;
+            keys_send(g_nav_vk, 0);
+            g_nav_key_ms = now;
+            g_nav_hold_until = now + NAV_HOLD_MS;
+            g_nav_next_tap = now + NAV_HOLD_MS + NAV_GAP_MS;
+            g_nav_phase = NAV_PH_HOLD;
+            return;
+        }
+        if ((LONG)(now - g_nav_wait_until) >= 0) {
+            char msg[120];
+            snprintf(msg, sizeof msg, "timeout waiting for %s (at %s)", e->to, at);
+            nav_fail(msg);
+        }
+        return;
+    }
 }
 
 static void keys_load(void) {
@@ -945,6 +1535,23 @@ static void keys_load(void) {
             strncpy(g_keys[g_key_count].text, line + a + 6, sizeof g_keys[g_key_count].text - 1);
             g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
             g_key_count++;
+        } else if (!strncmp(line + a, "goto ", 5) || !strncmp(line + a, "nav ", 4)) {
+            const char *p = line + a + (line[a] == 'g' ? 5 : 4);
+            char target[40];
+            int ti = 0;
+            while (*p == ' ' || *p == '\t') p++;
+            while (*p && *p != ' ' && *p != '\t' && ti < (int)sizeof target - 1) target[ti++] = *p++;
+            target[ti] = 0;
+            while (*p == ' ' || *p == '\t') p++;
+            if (!ti) {
+                say("keys: ignored line: %.40s", line + a);
+                continue;
+            }
+            g_keys[g_key_count].kind = KEY_GOTO;
+            strncpy(g_keys[g_key_count].text, target, sizeof g_keys[g_key_count].text - 1);
+            g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
+            g_keys[g_key_count].ms = *p ? (DWORD)strtoul(p, NULL, 10) : 0;
+            g_key_count++;
         } else if (!strncmp(line + a, "tap ", 4)) {
             const char *p = line + a + 4;
             while (*p == ' ' || *p == '\t') p++;
@@ -977,6 +1584,22 @@ void keys_drive(void) {
     if (g_key_frame % 15 == 7) state_dump();
     if (g_key_state == 0) {
         if (g_key_frame % 10 == 0) keys_load();
+        return;
+    }
+    if (g_nav_status == NAV_ST_RUNNING) {
+        nav_drive();
+        if (g_nav_status == NAV_ST_RUNNING) return;
+        if (g_nav_status == NAV_ST_FAILED) {
+            say("keys: goto failed; script stopped");
+            g_key_state = 0;
+            return;
+        }
+        g_key_index++;
+        g_key_until = now + 200;
+        if (g_key_index >= g_key_count) {
+            g_key_state = 0;
+            say("keys: script done");
+        }
         return;
     }
     if (!game_has_focus()) return;
@@ -1033,6 +1656,23 @@ void keys_drive(void) {
         if (c->kind == KEY_DUMP) {
             state_raw(c->text);
             g_key_index++;
+            return;
+        }
+        if (c->kind == KEY_GOTO) {
+            nav_start(c->text, c->ms);
+            say("keys: goto %s", c->text);
+            if (g_nav_status == NAV_ST_RUNNING) return;
+            if (g_nav_status == NAV_ST_REACHED) {
+                g_key_index++;
+                g_key_until = now + 200;
+                if (g_key_index >= g_key_count) {
+                    g_key_state = 0;
+                    say("keys: script done");
+                }
+                return;
+            }
+            say("keys: goto failed; script stopped");
+            g_key_state = 0;
             return;
         }
         if (c->kind == KEY_TAP) {

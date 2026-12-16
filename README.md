@@ -182,8 +182,15 @@ focus=1               the game window has input focus (scripted keys only go the
 phase=race            title | menu | loading | race | paused
 screen=TimerOverlay   the top UI movie's name ("" when none)
 stack=promptbar/Hud/Letterbox/InfoBar/PowerBar/TimerOverlay   every UI movie, bottom to top
+layers=7,9,27         active front-end layer ids, bottom to top (empty in a race)
 race=running          running | stopped
 keys=idle             idle, or n/total while an overlay.keys script runs
+at=online             classified screen (see `goto` below)
+nav=idle              idle | running | reached | failed: last `goto`
+nav_target=public-lobby-survival
+nav_route=online>mode-public>lobby-public-survival
+nav_step=3/3
+nav_message=reached   short result or failure reason of the last `goto`
 ```
 
 The screen names are the game's own: the front-end manager (at `0x00D64E0C`:
@@ -228,12 +235,31 @@ rewrites it on every selection change (`TEXT_SEASON_HELP`,
 the highlighted tile together with `menu_selected` / `menu_items`.
 `menu_selected` comes from the C++ `cDynamicMenu` of the active front-end
 layer (the Scaleform movie only receives the resulting help text and tile
-animations), and is empty on screens without one (title, loading, lobby).
+animations), and is empty on screens without one (title, loading, lobby, and
+the two embedded menu components of cNewQuickPlay are read too: mode select
+shows `menu_selected=0..2 menu_items=3`, track select its own list).
 Values lag nothing but can be stale when a screen closes: a `title` stays
 until the next screen writes its own, so compare `ui_frame` with `frame` and
 use `screen:` log lines for transitions. Still not visible: anything the
 movie draws on its own (including the lobby's selected row, which is not a
 `cDynamicMenu`).
+
+**`at=` and the screen graph.** The movie stack cannot tell the menus apart;
+`at=` classifies the current screen from the UI movie stack (title,
+createsave, signin, loading, race, paused), then the active front-end layer id
+(`layers=`), and where needed the screen's title text and game state:
+`title`, `main` (9), `episode` (54), `event` (55), `vehicle` (45), `online`
+(27), `mode-public` / `mode-private` / `mode` (10: cNewQuickPlay's mode select
+screen, split by the game state at `0xD6EE78` being 6 / 7 / other),
+`track` (10 with `+0x240` == 1), `lobby-public-race` / `-survival` /
+`-elimination` (and `lobby-private-*`, layer 46, from its title, e.g.
+`PUBLIC LOBBY - SURVIVAL BATTLE`), `lobby` (46 without a known title),
+`quickmatch` (49), `create` (48), `options` (30), `controls` (56), `profile`
+(36), `invites` (40), `friends` (41), `more` (28), `stats` (29),
+`leaderboards` (15), `decals` (16), `credits` (13), `popup` (47), `race`,
+`paused`, `loading`, `createsave`, `signin`, `title` and `unknown`. The layer
+manager keeps every screen pushed below the top one (a lobby can read
+`7,9,27,10,49,46`); the top id is the active screen.
 
 ### The UI capture (how it works)
 
@@ -257,11 +283,48 @@ themselves with `()_root.theController_mc.SetLayerName`, `TransitionIn` and
 notes; the `.gfx` strings list each movie's functions, for example the lobby
 movie has `SetupPlayer`, `SetEventDetails`, `SetCountdown`).
 
-### `waitfor` and the other key-script commands
+### `goto` and the other key-script commands
 
 `overlay.keys` (written atomically next to the DLL; consumed once) takes, one
-per line: `tap <Key>`, `type <text>`, `wait <ms>` and
+per line: `tap <Key>` (also `End` / `Start` for the End key), `type <text>`,
+`wait <ms>`, `goto <target> [timeout_ms]` (alias `nav`) and
 
+- `goto <target> [timeout_ms]` - navigate the menus to the named screen by
+  the shortest route over the front-end screen graph and hold the script until
+  the game is there (default timeout 90000 ms). The overlay does everything
+  in-process, so no key round trips or fixed sleeps are needed: it reads
+  `menu_selected` every frame, taps Left/Right closed-loop to the wanted item
+  (retrying a swallowed key), taps Return/End, and waits for the destination
+  screen in `overlay.state`. If a menu just opened and is still loading, a
+  swallowed selection or confirm is retried after a short settle. It writes
+  `nav=running|reached|failed`, `nav_target=`, `nav_route=`, `nav_step=` and
+  `nav_message=` to `overlay.state` and logs each step (`nav: ...`) to
+  `overlay.log`; a failed `goto` stops the script like a timed-out `waitfor`.
+  Targets are the graph's screens: `title`, `main`, `episode`, `mode` (offline
+  quick play mode select), `online`, `mode-public`, `mode-private`, `track`,
+  `lobby-public-race`, `lobby-public-survival`, `lobby-public-elimination`,
+  `lobby-private-race`, `lobby-private-survival`, `lobby-private-elimination`,
+  `race`, `paused`, `invites`, `profile`, `options`, `controls`, `more`.
+  Aliases: `public-lobby` / `public-lobby-{race,survival,elimination}` (same
+  for `private-*`), `public-mode`, `private-mode`, `pause`, `menu`,
+  `online-menu`, `invitations`, `friends-list`, `start`, `season`. `lobby`
+  and `lobby-public` / `lobby-private` match any lobby variant when already
+  there; routing to the generic name takes the first mode (Race). Examples:
+
+  ```
+  goto online 45000
+  goto public-lobby-survival 60000
+  goto race 120000
+  ```
+
+  Edges currently in the graph: title Return -> main; main item 0 episode,
+  1 mode, 2 online, 4 profile, 6 options, 7 controls, 8 more; Escape back to
+  main from each of those; online item 0 mode-public, 1 mode-private,
+  2 invites, Escape -> main, invites Escape -> online; mode-public/private
+  items 0/1/2 -> lobby-{public,private}-{race,survival,elimination}; mode item
+  0 -> track; track item 0 -> race; lobby-* End -> race; race Escape ->
+  paused; paused Escape -> race. Leave a lobby in-game with Escape, not via
+  the API.
 - `waitfor <timeout_ms> <text>` - hold until a movie name on the stack contains
   the text (case-insensitive); if the timeout passes first the script stops and
   logs it, so no keys are sent blind. `waitfor 60000 pause` after an Escape,
