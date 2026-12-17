@@ -58,10 +58,15 @@ your first own button or key press. `skip_intro=0` and `boot_to_menu=0` in
 licence; see `NOTICE`.
 
 On the online sign-in screen, **Ctrl+V** pastes the clipboard into the name
-or password field that has focus (the game's 16-character limit applies, and
-the field is cleared first, so a shorter paste replaces what was typed).
+or password field that has focus (the game's 16-character limit applies).
 This types through the keyboard, so characters that need AltGr on the
-current layout work too.
+current layout work too. The field actions on this screen are: a fresh open
+focuses the username with the cursor at the end of the prefilled name;
+**Tab** moves focus to the password field (typing only reaches the password
+after that Tab); **Backspace** deletes in the focused field; **Tab** again
+focuses the username with its whole text selected, so typing starts a new
+username and Backspace deletes it; **Enter** saves the credentials and closes
+the screen.
 
 If another mod already puts an ASI loader in `dinput8.dll`, leave our loader
 out. Put `splitsecpclive-overlay.asi` where that loader looks for `.asi`
@@ -203,11 +208,18 @@ What the stack tells you (sampled on 2026-12-16, VM1 and the ThinkPad):
 | Where the game is | `stack` |
 |---|---|
 | title, "PRESS ENTER TO START" | `onlinecountdown/promptbar/FE_Press_Start` (`phase=title`) |
-| profile creation | `.../FE_Press_Start/createsave` |
+| profile creation | `.../FE_Press_Start/createsave` (`at=createsave`) |
+| online login, "Enter login credentials" | `onlinecountdown/promptbar/createsave/onlineprofilecreation` (`phase=menu`, `at=signin`) |
 | main menu, online menu, mode select, **the lobby** | `onlinecountdown/promptbar` (`phase=menu`) |
 | loading between screens, the race loading | empty (`phase=loading`) |
 | in a race | `promptbar/Hud/Letterbox/InfoBar/PowerBar/TimerOverlay` (`phase=race`, `race=running`) |
 | pause menu | contains `pause` (`phase=paused`) |
+
+On the online login screen (`onlineprofilecreation`) the movie stack also
+keeps a `createsave` movie below it. The screen detector checks for the
+onlineprofile / signin / profilecreation movie first, so this screen is
+`at=signin`, while a plain profile creation screen (only `createsave` on the
+stack) stays `at=createsave`.
 
 **Which menu, and the lobby.** The movie stack cannot tell the menus apart, so
 the dev build also wraps the game's Scaleform movie calls (below) and adds what
@@ -290,7 +302,21 @@ movie has `SetupPlayer`, `SetEventDetails`, `SetCountdown`).
 
 `overlay.keys` (written atomically next to the DLL; consumed once) takes, one
 per line: `tap <Key>` (also `End` / `Start` for the End key), `type <text>`,
-`wait <ms>`, `goto <target> [timeout_ms]` (alias `nav`) and
+`wait <ms>`, `goto <target> [timeout_ms]` (alias `nav`),
+`signin <Username> <Password>` (alias `login`) and
+
+- `signin <Username> <Password>` - fill the online login screen and submit it
+  from the screen's default state (fresh open: cursor at the end of the
+  username). It expands to the screen's field action mapping: Tab (focus the
+  password field), 16 Backspaces (clear the password field), type the
+  password, Tab (select the whole username), type the username (replaces the
+  selection; pass `-` as the username to clear it with Backspace instead),
+  Return (save and close). The field actions behind it: Tab moves focus
+  between username and password; moving from password to username selects the
+  whole username; typing replaces a selection, Backspace deletes; Return saves
+  and closes the screen. This command assumes the default state on the
+  `signin` screen (does not work from a password-focused or partially edited
+  state); after it the script can continue with `wait` / `goto`.
 
 - `goto <target> [timeout_ms]` - navigate the menus to the named screen by
   the shortest route over the front-end screen graph and hold the script until
@@ -355,7 +381,9 @@ menu (id 27 = `cOnlinePlay`, vptr `0xBAFAD4`), and id 46 = `cLobby` (vptr
 `System::UI::cDynamicMenu` (vptr `0xBABBB4`; cMainMenu `+0x140`, cOnlinePlay
 `+0x13C`) whose config object (`+0x88`) points back to the screen at `+0x04`,
 which is how `overlay.state` finds the active one without hard-coding every
-screen's menu offset.
+screen's menu offset. The scan is limited to the active layer object's first
+`0x400` bytes (looking for the vtable itself or a pointer to it), so it never
+scans process memory per menu transition.
 
 `cDynamicMenu` holds the highlighted item: `+0x58` is the current index and
 `+0x60`/`+0x64` a small (3-entry) pending queue; `GetMenuPosition` (`0x44EA00`)

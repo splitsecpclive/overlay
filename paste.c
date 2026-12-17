@@ -237,10 +237,11 @@ int paste_in_progress(void) {
 #ifdef OVERLAY_DEV
 /* Lab-only file-driven key script (overlay.keys next to the DLL). One
    command per line: `tap Key`, `type Text`, `wait MS`, `waitfor MS Screen`,
-   `goto Target [timeout_ms]`. Keys are held for 300 ms and spaced 900 ms,
-   through the same SendInput path as the login paste, so it reaches the
-   game where external injection does not. */
-enum { KEY_WAIT, KEY_TAP, KEY_TYPE, KEY_WAITFOR, KEY_DUMP, KEY_SCAN, KEY_REFSCAN, KEY_TABLE, KEY_MOVIE, KEY_GOTO };
+   `goto Target [timeout_ms]`, `signin Username Password`. Keys are held for
+   300 ms and spaced 900 ms, through the same SendInput path as the login
+   paste, so it reaches the game where external injection does not. */
+enum { KEY_WAIT, KEY_TAP, KEY_TYPE, KEY_WAITFOR, KEY_DUMP, KEY_SCAN, KEY_REFSCAN, KEY_TABLE, KEY_MOVIE, KEY_GOTO,
+       KEY_BACKSPACES };
 typedef struct {
     int kind;
     WORD vk;
@@ -248,7 +249,8 @@ typedef struct {
     char text[64];
 } KeyCmd;
 static DWORD g_waitfor_start; /* 0 until the current waitfor began */
-static KeyCmd g_keys[64];
+#define KEYS_MAX 512 /* signin expands to several commands */
+static KeyCmd g_keys[KEYS_MAX];
 static int g_key_count, g_key_index, g_key_state; /* 0 idle, 1 delay, 2 held, 3 typing */
 static DWORD g_key_until;
 static int g_key_frame;
@@ -496,39 +498,51 @@ static void state_dump(void) {
    ids (+0x24 count, +0x28 array) and a table of screen objects (+0x04,
    0x98-byte entries, object pointer at +0x94).  The 3D menu screens own a
    System::UI::cDynamicMenu (vptr 0xBABBB4); its config object (+0x88)
-   points back to the screen at +0x04.  cDynamicMenu::GetMenuPosition()
-   (0x44EA00) returns the newest queued index (+0x60 count, +0x64 array)
-   or the base index +0x58; +0x7C is the item count.  The menu objects are
-   all allocated once at front-end start, so scan for them lazily per
-   screen and cache them. */
+   points back to the screen at +0x04 (or to cNewQuickPlay's embedded
+   member).  cDynamicMenu::GetMenuPosition() (0x44EA00) returns the newest
+   queued index (+0x60 count, +0x64 array) or the base index +0x58; +0x7C
+   is the item count.  Each screen stores its menu object (or a pointer to
+   it) inside its own object, so locate only the active screen's menu:
+   scanning all process memory for the vtable froze every menu transition
+   for about a second. */
 typedef struct { DWORD obj, cfg, owner; } MenuRef;
 static MenuRef g_menus[64];
 static int g_menu_n;
-static DWORD g_menu_scanned_for;
 
-static void menu_scan(void) {
-    MEMORY_BASIC_INFORMATION mbi;
-    BYTE *addr = (BYTE *)0x10000;
-    ULONGLONG started = GetTickCount64();
-    g_menu_n = 0;
-    while (addr < (BYTE *)0x7FFE0000 && VirtualQuery(addr, &mbi, sizeof mbi) == sizeof mbi) {
-        BYTE *base = (BYTE *)mbi.BaseAddress;
-        SIZE_T size = mbi.RegionSize, k;
-        if (mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READWRITE)) &&
-            !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && size < 0x10000000u) {
-            for (k = 0; k + 4 <= size; k += 4) {
-                if (*(DWORD *)(base + k) != 0x00BABBB4u) continue;
-                if (g_menu_n < (int)(sizeof g_menus / sizeof g_menus[0])) {
-                    DWORD o = (DWORD)(UINT_PTR)(base + k), cfg = word(o + 0x88);
-                    g_menus[g_menu_n].obj = o;
-                    g_menus[g_menu_n].cfg = cfg;
-                    g_menus[g_menu_n].owner = cfg >= 0x10000u ? word(cfg + 4) : 0;
-                    g_menu_n++;
-                }
-            }
+static void menu_note(DWORD o) {
+    DWORD cfg, owner;
+    int i;
+    if (o < 0x10000u || word(o) != 0x00BABBB4u) return;
+    cfg = word(o + 0x88);
+    if (cfg < 0x10000u) return;
+    owner = word(cfg + 4);
+    if (owner < 0x10000u) return;
+    for (i = 0; i < g_menu_n; i++) {
+        if (g_menus[i].obj == o) {
+            g_menus[i].cfg = cfg;
+            g_menus[i].owner = owner;
+            return;
         }
-        addr = base + size;
-        if (GetTickCount64() - started > 8000) break;
+    }
+    if (g_menu_n >= (int)(sizeof g_menus / sizeof g_menus[0])) return;
+    g_menus[g_menu_n].obj = o;
+    g_menus[g_menu_n].cfg = cfg;
+    g_menus[g_menu_n].owner = owner;
+    g_menu_n++;
+}
+
+/* Find the embedded cDynamicMenu object(s) or menu pointer(s) in the active
+   front-end screen object.  The documented menu offsets are +0x140/+0x1B0
+   (cMainMenu, cNewQuickPlay), so the first 0x400 bytes are enough; each
+   word stays a safe `word()` read across the end of the allocation. */
+static void menu_probe_active(DWORD active) {
+    DWORD off, v;
+    for (off = 0; off < 0x400u; off += 4) {
+        v = word(active + off);
+        if (v == 0x00BABBB4u)
+            menu_note(active + off);
+        else if (v >= 0x10000u && v < 0x7FFF0000u && word(v) == 0x00BABBB4u)
+            menu_note(v);
     }
 }
 
@@ -547,7 +561,7 @@ static DWORD menu_owner_for(DWORD active) {
    the menu's item count when known. */
 static int menu_read(int *count) {
     DWORD fm, tbl, stk, scnt, id, active, want;
-    int attempt, i;
+    int i, solo = -1, solo_n = 0;
     *count = 0;
     fm = word(0x00D64E04u);
     if (fm < 0x10000u) return -1;
@@ -560,9 +574,6 @@ static int menu_read(int *count) {
     active = word(tbl + id * 0x98 + 0x94);
     if (active < 0x10000u) return -1;
     want = menu_owner_for(active);
-    /* cNewQuickPlay (0xBAFD34) embeds its two cDynamicMenu components:
-       read the active one straight from the screen instead of relying on
-       the heap scan having found it (the scan caches at most 64 menus). */
     if (word(active) == 0x00BAFD34u) {
         DWORD o = want, cfg = word(o + 0x88), val, qn, arr;
         if (word(o) == 0x00BABBB4u && cfg >= 0x10000u && word(o + 0x88) == cfg &&
@@ -575,52 +586,36 @@ static int menu_read(int *count) {
             return (int)val;
         }
     }
-    for (attempt = 0; attempt < 2; attempt++) {
-        int stale = 0, found = 0, solo = -1, solo_n = 0;
-        for (i = 0; i < g_menu_n; i++) {
-            DWORD o, cfg, val, qn, arr, owner = g_menus[i].owner;
-            if (owner != want) {
-                /* Fall back to a single menu owned by an embedded member
-                   for screen classes not listed in menu_owner_for. */
-                if (owner > active && owner < active + 0x400u) {
-                    solo = i;
-                    solo_n++;
-                }
-                continue;
-            }
-            found = 1;
-            o = g_menus[i].obj;
-            cfg = g_menus[i].cfg;
-            if (word(o) != 0x00BABBB4u || word(o + 0x88) != cfg || word(cfg + 4) != owner) {
-                stale = 1;
-                break;
-            }
-            qn = word(o + 0x60);
-            arr = word(o + 0x64);
-            if (qn > 0 && qn <= 3 && arr >= 0x10000u) val = word(arr + 4 * (qn - 1));
-            else val = word(o + 0x58);
-            *count = (int)word(o + 0x7c);
-            return (int)val;
-        }
-        if (!found && solo_n == 1 && want == active) {
-            DWORD o = g_menus[solo].obj, cfg = g_menus[solo].cfg, val, qn, arr, owner = g_menus[solo].owner;
-            if (word(o) == 0x00BABBB4u && word(o + 0x88) == cfg && word(cfg + 4) == owner) {
-                qn = word(o + 0x60);
-                arr = word(o + 0x64);
-                if (qn > 0 && qn <= 3 && arr >= 0x10000u) val = word(arr + 4 * (qn - 1));
-                else val = word(o + 0x58);
-                *count = (int)word(o + 0x7c);
-                return (int)val;
-            }
-            stale = 1;
-        }
-        if (attempt == 0 && (stale || g_menu_n == 0 || active != g_menu_scanned_for)) {
-            menu_scan();
-            g_menu_scanned_for = active;
-            want = menu_owner_for(active);
+    menu_probe_active(active);
+    for (i = 0; i < g_menu_n;) {
+        DWORD o = g_menus[i].obj, cfg = g_menus[i].cfg, owner = g_menus[i].owner, val, qn, arr;
+        if (word(o) != 0x00BABBB4u || word(o + 0x88) != cfg || word(cfg + 4) != owner) {
+            g_menus[i] = g_menus[--g_menu_n]; /* drop a stale screen's menu */
             continue;
         }
-        break;
+        if (owner != want) {
+            /* Fall back to a single menu owned by an embedded member for
+               screen classes not listed in menu_owner_for. */
+            if (owner > active && owner < active + 0x400u) {
+                solo = i;
+                solo_n++;
+            }
+            i++;
+            continue;
+        }
+        qn = word(o + 0x60);
+        arr = word(o + 0x64);
+        if (qn > 0 && qn <= 3 && arr >= 0x10000u) val = word(arr + 4 * (qn - 1));
+        else val = word(o + 0x58);
+        *count = (int)word(o + 0x7c);
+        return (int)val;
+    }
+    if (solo_n == 1 && want == active) {
+        DWORD o = g_menus[solo].obj, qn = word(o + 0x60), arr = word(o + 0x64), val;
+        if (qn > 0 && qn <= 3 && arr >= 0x10000u) val = word(arr + 4 * (qn - 1));
+        else val = word(o + 0x58);
+        *count = (int)word(o + 0x7c);
+        return (int)val;
     }
     return -1;
 }
@@ -1079,8 +1074,12 @@ static const char *nav_at_screen(void) {
     if (n > 0) top = ids[n - 1];
     if (state_has("pause")) return "paused";
     if (race_active_now()) return "race";
-    if (state_has("createsave")) return "createsave";
+    /* The online sign-in movie (onlineprofilecreation) sits on top of a
+       createsave layer in the same FE movie stack; check it first so the
+       credentials screen reads signin, not createsave.  A plain profile
+       creation screen has createsave on top and no onlineprofile movie. */
     if (state_has("onlineprofile") || state_has("signin") || state_has("profilecreation")) return "signin";
+    if (state_has("createsave")) return "createsave";
     if (state_has("fe_press_start")) return "title";
     if (!g_state_stack[0]) return "loading";
     nav_title_copy(title, sizeof title);
@@ -1485,6 +1484,15 @@ static void nav_drive(void) {
     }
 }
 
+static KeyCmd *keys_add(int kind) {
+    KeyCmd *c;
+    if (g_key_count >= KEYS_MAX) return NULL;
+    c = &g_keys[g_key_count++];
+    memset(c, 0, sizeof *c);
+    c->kind = kind;
+    return c;
+}
+
 static void keys_load(void) {
     char path[MAX_PATH], buf[2048];
     FILE *f;
@@ -1498,7 +1506,7 @@ static void keys_load(void) {
     DeleteFileA(path);
     buf[n < 0 ? 0 : n] = 0;
     g_key_count = 0;
-    while (buf[i] && g_key_count < 64) {
+    while (buf[i] && g_key_count < KEYS_MAX - 8) {
         char line[160];
         int k = 0, a, b;
         while (buf[i] && buf[i] != '\n' && k < (int)sizeof line - 1) line[k++] = buf[i++];
@@ -1511,45 +1519,34 @@ static void keys_load(void) {
         line[b] = 0;
         if (!line[a] || line[a] == '#') continue;
         if (!strncmp(line + a, "wait ", 5) || !strncmp(line + a, "wait\t", 5)) {
-            g_keys[g_key_count].kind = KEY_WAIT;
-            g_keys[g_key_count].ms = (DWORD)atoi(line + a + 5);
-            g_key_count++;
+            KeyCmd *c = keys_add(KEY_WAIT);
+            if (c) c->ms = (DWORD)atoi(line + a + 5);
         } else if (!strncmp(line + a, "waitfor ", 8)) {
             /* waitfor <timeout_ms> <screen text>: hold the script until a
                movie name on the stack contains the text; if the timeout
                passes first the script stops (no blind keys after it). */
             char *end;
-            g_keys[g_key_count].kind = KEY_WAITFOR;
-            g_keys[g_key_count].ms = (DWORD)strtoul(line + a + 8, &end, 10);
-            while (*end == ' ' || *end == '	') end++;
-            strncpy(g_keys[g_key_count].text, end, sizeof g_keys[g_key_count].text - 1);
-            g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
-            g_key_count++;
+            KeyCmd *c = keys_add(KEY_WAITFOR);
+            if (c) {
+                c->ms = (DWORD)strtoul(line + a + 8, &end, 10);
+                while (*end == ' ' || *end == '	') end++;
+                strncpy(c->text, end, sizeof c->text - 1);
+            }
         } else if (!strncmp(line + a, "dump ", 5)) {
-            g_keys[g_key_count].kind = KEY_DUMP;
-            strncpy(g_keys[g_key_count].text, line + a + 5, sizeof g_keys[g_key_count].text - 1);
-            g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
-            g_key_count++;
+            KeyCmd *c = keys_add(KEY_DUMP);
+            if (c) strncpy(c->text, line + a + 5, sizeof c->text - 1);
         } else if (!strncmp(line + a, "scan ", 5)) {
-            g_keys[g_key_count].kind = KEY_SCAN;
-            strncpy(g_keys[g_key_count].text, line + a + 5, sizeof g_keys[g_key_count].text - 1);
-            g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
-            g_key_count++;
+            KeyCmd *c = keys_add(KEY_SCAN);
+            if (c) strncpy(c->text, line + a + 5, sizeof c->text - 1);
         } else if (!strncmp(line + a, "refscan ", 8)) {
-            g_keys[g_key_count].kind = KEY_REFSCAN;
-            strncpy(g_keys[g_key_count].text, line + a + 8, sizeof g_keys[g_key_count].text - 1);
-            g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
-            g_key_count++;
+            KeyCmd *c = keys_add(KEY_REFSCAN);
+            if (c) strncpy(c->text, line + a + 8, sizeof c->text - 1);
         } else if (!strncmp(line + a, "table ", 6)) {
-            g_keys[g_key_count].kind = KEY_TABLE;
-            strncpy(g_keys[g_key_count].text, line + a + 6, sizeof g_keys[g_key_count].text - 1);
-            g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
-            g_key_count++;
+            KeyCmd *c = keys_add(KEY_TABLE);
+            if (c) strncpy(c->text, line + a + 6, sizeof c->text - 1);
         } else if (!strncmp(line + a, "movie ", 6)) {
-            g_keys[g_key_count].kind = KEY_MOVIE;
-            strncpy(g_keys[g_key_count].text, line + a + 6, sizeof g_keys[g_key_count].text - 1);
-            g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
-            g_key_count++;
+            KeyCmd *c = keys_add(KEY_MOVIE);
+            if (c) strncpy(c->text, line + a + 6, sizeof c->text - 1);
         } else if (!strncmp(line + a, "goto ", 5) || !strncmp(line + a, "nav ", 4)) {
             const char *p = line + a + (line[a] == 'g' ? 5 : 4);
             char target[40];
@@ -1562,24 +1559,67 @@ static void keys_load(void) {
                 say("keys: ignored line: %.40s", line + a);
                 continue;
             }
-            g_keys[g_key_count].kind = KEY_GOTO;
-            strncpy(g_keys[g_key_count].text, target, sizeof g_keys[g_key_count].text - 1);
-            g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
-            g_keys[g_key_count].ms = *p ? (DWORD)strtoul(p, NULL, 10) : 0;
-            g_key_count++;
+            {
+                KeyCmd *c = keys_add(KEY_GOTO);
+                if (c) {
+                    strncpy(c->text, target, sizeof c->text - 1);
+                    c->ms = *p ? (DWORD)strtoul(p, NULL, 10) : 0;
+                }
+            }
         } else if (!strncmp(line + a, "tap ", 4)) {
             const char *p = line + a + 4;
             while (*p == ' ' || *p == '\t') p++;
-            g_keys[g_key_count].kind = KEY_TAP;
-            g_keys[g_key_count].vk = keys_vk(p);
-            g_key_count++;
+            KeyCmd *c = keys_add(KEY_TAP);
+            if (c) c->vk = keys_vk(p);
         } else if (!strncmp(line + a, "type ", 5)) {
             const char *p = line + a + 5;
             while (*p == ' ' || *p == '\t') p++;
-            g_keys[g_key_count].kind = KEY_TYPE;
-            strncpy(g_keys[g_key_count].text, p, sizeof g_keys[g_key_count].text - 1);
-            g_keys[g_key_count].text[sizeof g_keys[g_key_count].text - 1] = 0;
-            g_key_count++;
+            KeyCmd *c = keys_add(KEY_TYPE);
+            if (c) strncpy(c->text, p, sizeof c->text - 1);
+        } else if (!strncmp(line + a, "signin ", 7) || !strncmp(line + a, "login ", 6)) {
+            /* Online sign-in action from the default state (fresh open:
+               cursor at the end of the username):
+                 Tab           focus password
+                 Backspace x16 clear password
+                 type <pass>   password
+                 Tab           select the entire username
+                 type <user>   replace it (or "-" clears it with Backspace)
+                 Return        save and close
+               Works only on the online login screen (onlineprofilecreation). */
+            const char *p = line + a + (line[a] == 's' ? 7 : 6);
+            char user[40] = "", pass[40] = "";
+            int ui = 0, pi = 0;
+            KeyCmd *c;
+            while (*p == ' ' || *p == '\t') p++;
+            while (*p && *p != ' ' && *p != '\t' && ui < (int)sizeof user - 1) user[ui++] = *p++;
+            user[ui] = 0;
+            while (*p == ' ' || *p == '\t') p++;
+            while (*p && *p != ' ' && *p != '\t' && pi < (int)sizeof pass - 1) pass[pi++] = *p++;
+            pass[pi] = 0;
+            if (!ui) {
+                say("keys: ignored line: %.40s", line + a);
+                continue;
+            }
+            c = keys_add(KEY_TAP);
+            if (c) c->vk = VK_TAB;
+            c = keys_add(KEY_BACKSPACES);
+            if (c) c->ms = 16;
+            if (pi) {
+                c = keys_add(KEY_TYPE);
+                if (c) strncpy(c->text, pass, sizeof c->text - 1);
+            }
+            c = keys_add(KEY_TAP);
+            if (c) c->vk = VK_TAB;
+            if (!strcmp(user, "-")) {
+                c = keys_add(KEY_BACKSPACES);
+                if (c) c->ms = 1;
+            } else {
+                c = keys_add(KEY_TYPE);
+                if (c) strncpy(c->text, user, sizeof c->text - 1);
+            }
+            c = keys_add(KEY_TAP);
+            if (c) c->vk = VK_RETURN;
+            say("keys: signin user=%s password=%d chars", user, pi);
         } else {
             say("keys: ignored line: %.40s", line + a);
         }
@@ -1688,6 +1728,17 @@ void keys_drive(void) {
             }
             say("keys: goto failed; script stopped");
             g_key_state = 0;
+            return;
+        }
+        if (c->kind == KEY_BACKSPACES) {
+            DWORD n;
+            for (n = 0; n < c->ms; n++) {
+                keys_send(VK_BACK, 0);
+                keys_send(VK_BACK, 1);
+            }
+            say("keys: backspace x%lu", (unsigned long)c->ms);
+            g_key_index++;
+            g_key_until = now + 300;
             return;
         }
         if (c->kind == KEY_TAP) {
