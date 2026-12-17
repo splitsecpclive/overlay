@@ -229,7 +229,10 @@ ui_frame=1618                    frame of the newest UI write (staleness)
 
 Seen so far: `title` is `TEXT_FE_main_menu_NAME`, `TEXT_FE_online_play_NAME`,
 `TEXT_CHOOSE_GAMEMODE`, then `PUBLIC LOBBY - RACE`; empty lobby slots read
-`TEXT_INVITE`. `help` is the prompt bar's scrolling help line: the 3D menu
+`TEXT_INVITE` and a joining player's row reads `TEXT_SYNCHING` until its
+setup syncs (seen live 2026-12-17 on the ThinkPad during a stand-in
+station join: `player[2]=2 | Unselected | TEXT_SYNCHING | - | true | 0`;
+every `SetupPlayer[i]` row is written whatever its name). `help` is the prompt bar's scrolling help line: the 3D menu
 rewrites it on every selection change (`TEXT_SEASON_HELP`,
 `TEXT_FE_online_play_NAME_HELP`, `TEXT_PUBLIC_RACE_HELP`, ...), so it names
 the highlighted tile together with `menu_selected` / `menu_items`.
