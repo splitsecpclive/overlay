@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.8.0](https://github.com/splitsecpclive/overlay/compare/v0.7.0...v0.8.0) (2026-12-18)
+
+
+### Features
+
+* **overlay:** detect online login screen and add signin key action ([92522e7](https://github.com/splitsecpclive/overlay/commit/92522e709d1c27bedcc821c2c2b4d30efd6b4c1f))
+* **overlay:** file-driven key script for lab runs (dev build only) ([2942f75](https://github.com/splitsecpclive/overlay/commit/2942f75d4b10e1fd03864b1f8ef62acfd7a72f8e))
+* **overlay:** goto menu navigation with screen graph in overlay.keys ([f6e2ec9](https://github.com/splitsecpclive/overlay/commit/f6e2ec975c7d406dd2be4ed8a9de24b65edd50c6))
+* **overlay:** native HUD notices with danger alert, F10 perf and thread panel ([9949b54](https://github.com/splitsecpclive/overlay/commit/9949b54fdd9951ca2712a453ab7a78694d6b7614))
+* **overlay:** overlay.state game-state file and waitfor for lab runs (dev build only) ([1178910](https://github.com/splitsecpclive/overlay/commit/11789106cc10f680b15b2dd8b15aa3c271c1f388))
+* **overlay:** read the game's UI state from its Scaleform calls (dev build) ([f814900](https://github.com/splitsecpclive/overlay/commit/f814900e4bac0da9d4aeba50fea9dc45672b2a03))
+* **overlay:** read the highlighted 3D menu item into overlay.state ([4cd49f6](https://github.com/splitsecpclive/overlay/commit/4cd49f61b1506e47bedad86a54763f99c213d691))
+
+
+### Bug Fixes
+
+* **overlay:** leave the cursor hook off by default under Wine/Proton ([6053c74](https://github.com/splitsecpclive/overlay/commit/6053c7427ea5cf9dbe179bcb2a692c8429a8934c))
+* **overlay:** read cNewQuickPlay's embedded menu directly and retry selection longer ([408f198](https://github.com/splitsecpclive/overlay/commit/408f198a6d1866b5072fb1e48707add07fe5859d))
+* **overlay:** readable 720p text and focus the game at countdown 5s ([b6d62f7](https://github.com/splitsecpclive/overlay/commit/b6d62f7a83331134cc74abd88e277b067a62a9f0))
+
 ## [0.7.0](https://github.com/splitsecpclive/overlay/compare/v0.6.0...v0.7.0) (2026-12-14)
 
 
