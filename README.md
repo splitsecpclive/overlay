@@ -32,8 +32,9 @@ exclusive fullscreen, at the resolution it is set to. The game has no
 windowed mode of its own, and in exclusive fullscreen an alt-tab can freeze
 it for good, with or without this overlay; in the window, alt-tab is an
 ordinary switch. `borderless=0` in `overlay.ini` (next to the DLL) turns this
-off. The window never retakes the front on loads or resets - only when a race
-starts, as its input capture resumes - and outside races the mouse cursor is
+off. The window never retakes the front on loads or resets - only at the
+start countdown's 5-second mark and again when a race starts, as its input
+capture resumes - and outside races the mouse cursor is
 left alone: visible and free to click away with, hiding itself after a few
 seconds still over the game window (`cursor_idle_ms`) and returning on any
 move.

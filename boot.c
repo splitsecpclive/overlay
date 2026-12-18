@@ -406,7 +406,7 @@ static DWORD WINAPI boot_menu_watch(LPVOID unused) {
         if (f.screen == 9 && f.screen_state == 2 && f.layer != 0x18) {
             say("[boot] main menu reached after %.1f s with no button pressed",
                 (GetTickCount() - g_boot_t0) / 1000.0);
-            focus_game_window(); /* unfocused, Windows keeps the loading cursor up */
+            focus_game_window("main menu"); /* unfocused, Windows keeps the loading cursor up */
             g_boot_menu_active = 0;
             break;
         }

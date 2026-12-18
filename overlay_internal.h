@@ -43,6 +43,10 @@ void paste_drive(void);
 void paste_clipboard(void);
 void paste_text(const char *text);
 void keys_drive(void);
+void countdown_watch_install(void);
+int countdown_focus_take(void);
+void countdown_watch_race_start(void);
+void ui_hooks_uninstall(void);
 
 /* bindhook.c */
 void maybe_hook_bind(void);
@@ -56,6 +60,6 @@ void boot_quiesce(void);
 void maybe_hook_threads(void); /* threadhook.c: dev thread-creation log */
 void thread_unhook(void);
 void maybe_hook_crash_dump(void); /* threadhook.c: dev minidump on an unhandled exception */
-void focus_game_window(void); /* overlay.c; also used by boot.c at the menu */
+void focus_game_window(const char *why); /* overlay.c; also used by boot.c at the menu */
 
 #endif

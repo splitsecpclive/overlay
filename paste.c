@@ -234,7 +234,67 @@ int paste_in_progress(void) {
     return g_paste_count != 0;
 }
 
+/* The start countdown (all builds): the prompt bar shows the game starting
+   in 5..1 and the root movie's SetCountdown receives the seconds left on
+   every frame of the lobby countdown. The overlay brings the game window
+   to the front when the countdown is at 5 s and again when the race
+   starts (overlay.c). The Scaleform movie vtable at 0x00C41CF4 is shared
+   by every UI movie; the dev UI capture wraps these same two slots for
+   its own record, release builds wrap them only for this watcher. */
+static volatile LONG g_countdown_focus;        /* set once when the countdown reaches 5 */
+static volatile LONG g_countdown_seconds = -1; /* last SetCountdown value */
+static volatile LONG g_countdown_text = -1;    /* last gamestartCount digit, -1 other */
+
+static int variant_number(const void *v, double *out) {
+    if (!v || IsBadReadPtr(v, 16)) return 0;
+    const DWORD *w = (const DWORD *)v;
+    if ((w[0] & 0x7F) != 3) return 0;
+    *out = *(const double *)(w + 2);
+    return 1;
+}
+
+static int variant_text(const void *v, char *out, size_t cap) {
+    if (!v || IsBadReadPtr(v, 16)) return 0;
+    const DWORD *w = (const DWORD *)v;
+    if ((w[0] & 0x7F) != 4 || !w[2] || IsBadReadPtr((const void *)(UINT_PTR)w[2], 1)) return 0;
+    snprintf(out, cap, "%s", (const char *)(UINT_PTR)w[2]);
+    return 1;
+}
+
+static void countdown_watch_set(const char *path, const void *value) {
+    if (!path || IsBadReadPtr(path, 1) ||
+        !strstr(path, "mc_gameStarts.mc_countDown.txt_gamestartCount.text"))
+        return;
+    char text[16];
+    if (!variant_text(value, text, sizeof text)) return;
+    int d = text[0] >= '0' && text[0] <= '9' && !text[1] ? text[0] - '0' : -1;
+    LONG prev = InterlockedExchange(&g_countdown_text, d);
+    if (d == 5 && prev != 5) InterlockedExchange(&g_countdown_focus, 1);
+}
+
+static void countdown_watch_invoke(const char *name, const void *args, int n) {
+    if (!name || n < 1 || !args || strcmp(name, "_root.SetCountdown") != 0) return;
+    double seconds;
+    if (!variant_number(args, &seconds) || !isfinite(seconds)) return;
+    int secs = (int)(seconds + 0.5);
+    if (secs < 0 || secs > 300) return;
+    LONG prev = InterlockedExchange(&g_countdown_seconds, secs);
+    if (secs == 5 && prev > 5) InterlockedExchange(&g_countdown_focus, 1);
+    if (secs > 5) InterlockedExchange(&g_countdown_text, -1); /* re-arm the text edge */
+}
+
+int countdown_focus_take(void) {
+    return InterlockedExchange(&g_countdown_focus, 0) != 0;
+}
+
+void countdown_watch_race_start(void) {
+    InterlockedExchange(&g_countdown_text, -1);
+    InterlockedExchange(&g_countdown_seconds, -1);
+}
+
 #ifdef OVERLAY_DEV
+void countdown_watch_install(void) { /* installed with the dev UI capture (ui_install) */ }
+
 /* Lab-only file-driven key script (overlay.keys next to the DLL). One
    command per line: `tap Key`, `type Text`, `wait MS`, `waitfor MS Screen`,
    `goto Target [timeout_ms]`, `signin Username Password`. Keys are held for
@@ -654,7 +714,8 @@ static UiEntry g_ui[UI_MAX];
 static int g_ui_n, g_ui_dirty;
 static DWORD g_ui_movies[64];
 static CRITICAL_SECTION g_ui_cs;
-static int g_ui_cs_ready;
+static int g_ui_cs_ready, g_ui_installed;
+static volatile LONG g_ui_inflight;
 typedef int(__fastcall *ui_set_fn)(void *, void *, const char *, const void *, int);
 typedef int(__fastcall *ui_inv_fn)(void *, void *, const char *, void *, const void *, int);
 static ui_set_fn g_ui_set_orig;
@@ -710,9 +771,14 @@ static void ui_note(DWORD movie, const char *key, const char *val) {
 
 static int __fastcall ui_set_hook(void *self, void *edx, const char *path, const void *value, int type) {
     char val[160];
+    int r;
+    InterlockedIncrement(&g_ui_inflight);
+    countdown_watch_set(path, value);
     ui_format(value, val, sizeof val);
     ui_note((DWORD)(UINT_PTR)self, path, val);
-    return g_ui_set_orig(self, edx, path, value, type);
+    r = g_ui_set_orig(self, edx, path, value, type);
+    InterlockedDecrement(&g_ui_inflight);
+    return r;
 }
 
 /* Invoke names whose first argument says which row/slot/item they are
@@ -725,8 +791,10 @@ static int ui_indexed(const char *name) {
 static int __fastcall ui_inv_hook(void *self, void *edx, const char *name, void *ret, const void *args, int n) {
     char val[160], one[64], key[100], first[40];
     int i, len = 0, r;
+    InterlockedIncrement(&g_ui_inflight);
     val[0] = 0;
     first[0] = 0;
+    countdown_watch_invoke(name, args, n);
     for (i = 0; i < n && i < 6 && args && !IsBadReadPtr(args, (UINT)(16 * (i + 1))); i++) {
         ui_format((const char *)args + 16 * i, one, sizeof one);
         if (!i) snprintf(first, sizeof first, "%s", one);
@@ -744,6 +812,7 @@ static int __fastcall ui_inv_hook(void *self, void *edx, const char *name, void 
             snprintf(key, sizeof key, "()%s", name);
         ui_note((DWORD)(UINT_PTR)self, key, val);
     }
+    InterlockedDecrement(&g_ui_inflight);
     return r;
 }
 
@@ -819,7 +888,23 @@ static void ui_install(void) {
     vt[0x2C / 4] = (DWORD)(UINT_PTR)ui_set_hook;
     vt[0x48 / 4] = (DWORD)(UINT_PTR)ui_inv_hook;
     VirtualProtect(vt, 0x60, old, &old);
+    g_ui_installed = 1;
     say("ui capture: movie setter and invoke wrapped");
+}
+
+/* Restore the movie vtable on unload: a live dev replacement unloads this
+   copy while the game keeps calling the vtable, so leaving our hooks in
+   it made the next UI write jump into the unloaded module. */
+void ui_hooks_uninstall(void) {
+    DWORD *vt = (DWORD *)(UINT_PTR)0x00C41CF4u, old;
+    if (!g_ui_installed) return;
+    g_ui_installed = 0;
+    if (!IsBadReadPtr(vt, 0x60) && VirtualProtect(vt, 0x60, PAGE_READWRITE, &old)) {
+        vt[0x2C / 4] = (DWORD)(UINT_PTR)g_ui_set_orig;
+        vt[0x48 / 4] = (DWORD)(UINT_PTR)g_ui_inv_orig;
+        VirtualProtect(vt, 0x60, old, &old);
+    }
+    for (int i = 0; i < 200 && g_ui_inflight; i++) Sleep(5);
 }
 
 /* Writes overlay.ui when something changed: "<movie#> <path> = <value>
@@ -1768,5 +1853,64 @@ void keys_drive(void) {
         g_key_state = 1;
         g_key_until = now + 500;
     }
+}
+#else
+/* Release builds: only the countdown watcher, none of the dev UI capture. */
+typedef int(__fastcall *count_set_fn)(void *, void *, const char *, const void *, int);
+typedef int(__fastcall *count_inv_fn)(void *, void *, const char *, void *, const void *, int);
+static count_set_fn g_count_set_orig;
+static count_inv_fn g_count_inv_orig;
+static int g_count_installed;
+static volatile LONG g_ui_inflight;
+static int __fastcall count_set_hook(void *self, void *edx, const char *path, const void *value, int type) {
+    int r;
+    InterlockedIncrement(&g_ui_inflight);
+    countdown_watch_set(path, value);
+    r = g_count_set_orig(self, edx, path, value, type);
+    InterlockedDecrement(&g_ui_inflight);
+    return r;
+}
+static int __fastcall count_inv_hook(void *self, void *edx, const char *name, void *ret, const void *args, int n) {
+    int r;
+    InterlockedIncrement(&g_ui_inflight);
+    countdown_watch_invoke(name, args, n);
+    r = g_count_inv_orig(self, edx, name, ret, args, n);
+    InterlockedDecrement(&g_ui_inflight);
+    return r;
+}
+void countdown_watch_install(void) {
+    static int done, warned;
+    DWORD *vt = (DWORD *)(UINT_PTR)0x00C41CF4u, old;
+    if (done) return;
+    if (IsBadReadPtr(vt, 0x60) || vt[0x2C / 4] != 0x00991010u || vt[0x48 / 4] != 0x0098D2E0u) {
+        if (!warned) {
+            warned = 1;
+            say("countdown watch: movie vtable does not match");
+        }
+        return;
+    }
+    done = 1;
+    g_count_set_orig = (count_set_fn)(UINT_PTR)vt[0x2C / 4];
+    g_count_inv_orig = (count_inv_fn)(UINT_PTR)vt[0x48 / 4];
+    if (!VirtualProtect(vt, 0x60, PAGE_READWRITE, &old)) {
+        say("countdown watch: cannot unprotect the movie vtable");
+        return;
+    }
+    vt[0x2C / 4] = (DWORD)(UINT_PTR)count_set_hook;
+    vt[0x48 / 4] = (DWORD)(UINT_PTR)count_inv_hook;
+    VirtualProtect(vt, 0x60, old, &old);
+    g_count_installed = 1;
+    say("countdown watch: movie setter and invoke wrapped");
+}
+void ui_hooks_uninstall(void) {
+    DWORD *vt = (DWORD *)(UINT_PTR)0x00C41CF4u, old;
+    if (!g_count_installed) return;
+    g_count_installed = 0;
+    if (!IsBadReadPtr(vt, 0x60) && VirtualProtect(vt, 0x60, PAGE_READWRITE, &old)) {
+        vt[0x2C / 4] = (DWORD)(UINT_PTR)g_count_set_orig;
+        vt[0x48 / 4] = (DWORD)(UINT_PTR)g_count_inv_orig;
+        VirtualProtect(vt, 0x60, old, &old);
+    }
+    for (int i = 0; i < 200 && g_ui_inflight; i++) Sleep(5);
 }
 #endif

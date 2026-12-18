@@ -70,10 +70,28 @@ void say(const char *fmt, ...) {
 
 /* ---- Reading the game's memory ------------------------------------------ */
 
+/* clang-cl's /EHa drops the SEH try level before a direct memcpy intrinsic
+   call (the intrinsic is nounwind), which lets an access violation in it
+   escape the __try below. Call through a volatile pointer so it stays an
+   ordinary indirect call and the __try is active while the copy faults. */
+typedef void *(__cdecl *OverlayMemcpyFn)(void *, const void *, size_t);
+static OverlayMemcpyFn volatile g_memcpy = memcpy;
+
+/* Read game memory without raising: ReadProcessMemory reports an unreadable
+   page instead of faulting, so the memory scans below (and the background
+   font thread at race start) cannot crash the game if the game unmaps or
+   reshapes a region while they run. */
+static SIZE_T read_mem(DWORD address, void *out, SIZE_T size) {
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (const void *)(UINT_PTR)address, out, size, &got))
+        return got;
+    return got;
+}
+
 int peek(DWORD address, void *out, size_t size) {
     if (address < 0x10000) return 0;
     __try {
-        memcpy(out, (const void *)(UINT_PTR)address, size);
+        g_memcpy(out, (const void *)(UINT_PTR)address, size);
         return 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
@@ -911,21 +929,34 @@ static int power_of_two(int n) {
 static DWORD find_game_font(void) {
     MEMORY_BASIC_INFORMATION mbi;
     DWORD found = 0;
+    DWORD buf[4096]; /* 16 KB chunks, read without faulting */
     for (BYTE *a = (BYTE *)0x10000; a < (BYTE *)0x7FFF0000; a = (BYTE *)mbi.BaseAddress + mbi.RegionSize) {
         if (!VirtualQuery(a, &mbi, sizeof mbi)) break;
         if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || mbi.Protect != PAGE_READWRITE) continue;
-        const DWORD *p = (const DWORD *)mbi.BaseAddress;
-        size_t n = mbi.RegionSize / 4;
-        __try {
-            for (size_t i = 0; i + 20 <= n; i++) {
-                if (p[i] != GAME_FONT_VTABLE) continue;
+        BYTE *base = (BYTE *)mbi.BaseAddress;
+        SIZE_T len = mbi.RegionSize;
+        if (base < a) {
+            len -= (SIZE_T)(a - base);
+            base = a;
+        }
+        size_t n = len / 4;
+        for (SIZE_T off = 0; off + 4 <= len && !found; off += sizeof buf) {
+            SIZE_T want = len - off < sizeof buf ? len - off : sizeof buf;
+            SIZE_T got = read_mem((DWORD)(UINT_PTR)(base + off), buf, want);
+            size_t cnt = got / 4;
+            for (size_t k = 0; k < cnt; k++) {
+                size_t i = off / 4 + k;
+                if (i + 20 > n) break;
+                if (buf[k] != GAME_FONT_VTABLE) continue;
+                DWORD candidate = (DWORD)(UINT_PTR)(base + off + 4 * k);
+                DWORD nameptr = 0;
                 char name[sizeof GAME_FONT_NAME];
-                if (peek(p[i + 8], name, sizeof name) && memcmp(name, GAME_FONT_NAME, sizeof name) == 0) {
-                    found = (DWORD)(UINT_PTR)&p[i];
+                if (peek(candidate + 0x20, &nameptr, 4) && peek(nameptr, name, sizeof name) &&
+                    memcmp(name, GAME_FONT_NAME, sizeof name) == 0) {
+                    found = candidate;
                     break;
                 }
             }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
         if (found) break;
     }
@@ -1007,8 +1038,15 @@ static int load_game_font(void) {
 }
 
 static DWORD WINAPI game_font_thread(LPVOID unused) {
+    int ok = 0;
     (void)unused;
-    InterlockedExchange(&g_game_font, load_game_font() ? 2 : 3);
+    __try {
+        ok = load_game_font();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        say("font: search raised 0x%08lx; text stays off", GetExceptionCode());
+        ok = 0;
+    }
+    InterlockedExchange(&g_game_font, ok ? 2 : 3);
     return 0;
 }
 
@@ -1034,24 +1072,53 @@ static void ensure_texture(IDirect3DDevice9 *device) {
     /* A texture from another device is leaked rather than released here. */
     g_texture = NULL;
     g_texture_device = device;
-    if (FAILED(IDirect3DDevice9_CreateTexture(device, g_font.w, g_font.h, 1, 0, D3DFMT_A8R8G8B8,
+    if (FAILED(IDirect3DDevice9_CreateTexture(device, g_font.w, g_font.h, 0, 0, D3DFMT_A8R8G8B8,
                                               D3DPOOL_MANAGED, &g_texture, NULL))) {
         say("CreateTexture failed");
         g_texture = NULL;
         return;
     }
-    D3DLOCKED_RECT locked;
-    if (FAILED(IDirect3DTexture9_LockRect(g_texture, 0, &locked, NULL, 0))) {
-        IDirect3DTexture9_Release(g_texture);
-        g_texture = NULL;
-        return;
+    /* Every mip level, box-filtered from the atlas above it. Text is drawn
+       well below the 64 px em the atlas is rasterised at (a 26 ui name is
+       20 px at 1080p, 12 px for a prompt label), and sampling only level 0
+       lost the thin italic strokes at those sizes. With the chain the
+       sampler picks the level near the drawn size instead. */
+    const BYTE *src = g_font.alpha;
+    int w = g_font.w, h = g_font.h, level = 0;
+    BYTE *next = NULL;
+    for (;;) {
+        D3DLOCKED_RECT locked;
+        if (FAILED(IDirect3DTexture9_LockRect(g_texture, (DWORD)level, &locked, NULL, 0))) {
+            say("font mip level %d LockRect failed", level);
+            break;
+        }
+        for (int y = 0; y < h; y++) {
+            DWORD *row = (DWORD *)((BYTE *)locked.pBits + y * locked.Pitch);
+            for (int x = 0; x < w; x++)
+                row[x] = ((DWORD)src[y * w + x] << 24) | 0x00FFFFFF;
+        }
+        IDirect3DTexture9_UnlockRect(g_texture, (DWORD)level);
+        if (w == 1 && h == 1) break;
+        int nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1;
+        BYTE *down = (BYTE *)malloc((size_t)nw * (size_t)nh);
+        if (!down) break;
+        for (int y = 0; y < nh; y++) {
+            int y0 = h > 1 ? y * 2 : 0, y1 = h > 1 ? y0 + 1 : 0;
+            for (int x = 0; x < nw; x++) {
+                int x0 = w > 1 ? x * 2 : 0, x1 = w > 1 ? x0 + 1 : 0;
+                unsigned sum = (unsigned)src[y0 * w + x0] + (unsigned)src[y0 * w + x1] +
+                               (unsigned)src[y1 * w + x0] + (unsigned)src[y1 * w + x1];
+                down[y * nw + x] = (BYTE)((sum + 2) >> 2);
+            }
+        }
+        free(next);
+        next = down;
+        src = next;
+        w = nw;
+        h = nh;
+        level++;
     }
-    for (int y = 0; y < g_font.h; y++) {
-        DWORD *row = (DWORD *)((BYTE *)locked.pBits + y * locked.Pitch);
-        for (int x = 0; x < g_font.w; x++)
-            row[x] = ((DWORD)g_font.alpha[y * g_font.w + x] << 24) | 0x00FFFFFF;
-    }
-    IDirect3DTexture9_UnlockRect(g_texture, 0);
+    free(next);
 }
 
 static float text_width(float size, const char *s) {
@@ -2833,10 +2900,18 @@ static void probe_log(const Car *cars, int count, int live) {
     }
 }
 
+/* UI scale from the render height: 0.75 at 1080p (a bit smaller than 1:1)
+   and never below it. 720p used to halve everything to 0.5, leaving the
+   prompt labels at 8 px, unreadable on the game's own italic font. */
+static float ui_scale(float H) {
+    float ui = H / 1080.0f * 0.75f;
+    return ui < 0.75f ? 0.75f : ui;
+}
+
 static void build(float W, float H) {
     for (int i = 0; i < L_COUNT; i++) g_layers[i].n = 0;
     g_replace_count = 0;
-    float ui = H / 1080.0f * 0.75f; /* a bit smaller than 1:1 at 1080p */
+    float ui = ui_scale(H);
     Car cars[16];
     int count = read_cars(cars, 16);
     /* The tutorial's staged drone cars sit below the track until they are
@@ -3277,7 +3352,7 @@ static void setup_states(IDirect3DDevice9 *d) {
     IDirect3DDevice9_SetTextureStageState(d, 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
     IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
     IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
     IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
     IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
     IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_SRGBTEXTURE, FALSE);
@@ -3411,7 +3486,7 @@ static const GUID IID_OverlayTex9 = {0x85c31227, 0x3de5, 0x4f00,
    time (orange) on one 0-50 ms axis, one sample per Present. */
 static void draw_perf(float W, float H) {
     if (!g_debug || !g_perf_n) return;
-    float ui = H / 1080.0f * 0.75f;
+    float ui = ui_scale(H);
     float margin = 18 * ui, pw = 380 * ui;
     int tlines = g_perf_tgroup_n < 18 ? g_perf_tgroup_n : 18;
     float ph = 128 * ui + (g_perf_tgroup_n ? (24 + tlines * 16) * ui : 0);
@@ -3666,7 +3741,8 @@ static void *__fastcall ad_hook_selector(void *holder, void *unused, void *frame
             DWORD src = frame ? word((DWORD)(UINT_PTR)frame + 4) : 0;
             if (ai && src && ad_link_on()) {
                 __try {
-                    *(DWORD *)(ai + 8) = src + 0x10;
+                    DWORD link = src + 0x10;
+                    g_memcpy((void *)(UINT_PTR)(ai + 8), &link, 4);
                 } __except (EXCEPTION_EXECUTE_HANDLER) {
                 }
             }
@@ -3819,6 +3895,7 @@ static DWORD g_pp_scan_at;
 static void scan_pp_instances(void) {
     MEMORY_BASIC_INFORMATION mbi;
     BYTE *addr = NULL;
+    DWORD buf[4096];
     g_pp_count = 0;
     while (g_pp_count < 16 &&
            VirtualQueryEx(GetCurrentProcess(), addr, &mbi, sizeof mbi)) {
@@ -3826,19 +3903,22 @@ static void scan_pp_instances(void) {
         BYTE *end = base + mbi.RegionSize;
         if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
             !(mbi.Protect & PAGE_GUARD) && (mbi.Protect & 0xFF) != PAGE_NOACCESS) {
-            __try {
-                BYTE *p;
-                for (p = base; p + 4 <= end; p += 4) {
-                    BYTE *inst;
-                    if (*(DWORD *)p != PP_NAME0) continue;
-                    inst = p - 0x4C;
+            SIZE_T len = (SIZE_T)(end - base);
+            for (SIZE_T off = 0; off + 4 <= len && g_pp_count < 16; off += sizeof buf) {
+                SIZE_T want = len - off < sizeof buf ? len - off : sizeof buf;
+                SIZE_T got = read_mem((DWORD)(UINT_PTR)(base + off), buf, want);
+                size_t cnt = got / 4;
+                for (size_t k = 0; k < cnt && g_pp_count < 16; k++) {
+                    if (buf[k] != PP_NAME0) continue;
+                    DWORD p = (DWORD)(UINT_PTR)(base + off + 4 * k);
+                    BYTE *inst = (BYTE *)(UINT_PTR)(p - 0x4C);
                     if (inst < base || inst + 0x1E0 > end) continue;
-                    if (*(DWORD *)(inst + 0x74) == PP_NAME1 &&
-                        *(DWORD *)(inst + 0x164) == PP_NAME_ROUTE_A &&
-                        *(DWORD *)(inst + 0x1DC) == PP_NAME_ROUTE_B)
+                    DWORD v = 0;
+                    if (peek((DWORD)(UINT_PTR)(inst + 0x74), &v, 4) && v == PP_NAME1 &&
+                        peek((DWORD)(UINT_PTR)(inst + 0x164), &v, 4) && v == PP_NAME_ROUTE_A &&
+                        peek((DWORD)(UINT_PTR)(inst + 0x1DC), &v, 4) && v == PP_NAME_ROUTE_B)
                         g_pp_inst[g_pp_count++] = (DWORD)(UINT_PTR)inst;
                 }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
             }
         }
         if (end <= addr) break;
@@ -4193,10 +4273,10 @@ static void focus_log(void) {
     }
 }
 
-/* Bring the game to the front: reserved for a race starting, when its
-   input capture resumes. A background process's SetForegroundWindow is
+/* Bring the game to the front: at the start countdown's 5 s mark and again
+   when a race starts. A background process's SetForegroundWindow is
    refused, hence the attach to the foreground thread's input queue. */
-void focus_game_window(void) {
+void focus_game_window(const char *why) {
     HWND w = game_window(), fg;
     DWORD fg_tid, my_tid;
     BOOL attached = FALSE;
@@ -4212,7 +4292,7 @@ void focus_game_window(void) {
     SetWindowPos(w, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     SetForegroundWindow(w);
     if (attached) AttachThreadInput(fg_tid, my_tid, FALSE);
-    say("race start: game window brought to front");
+    say("%s: game window brought to front", why);
 }
 
 /* Dev bisect switch: `hooks = 0` in overlay.ini skips every install-time
@@ -4271,6 +4351,7 @@ static void overlay(IDirect3DDevice9 *d) {
     }
     maybe_hook_autodrive();
     if (mask & HOOK_CURSOR) maybe_hook_cursor();
+    countdown_watch_install();
     paste_drive();
 #ifdef OVERLAY_DEV
     keys_drive();
@@ -4296,13 +4377,18 @@ static void overlay(IDirect3DDevice9 *d) {
         say("auto-drive off: released builds do not drive online");
         ad_notice_toggle("AUTO-DRIVE OFF (ONLINE)");
     }
-    /* The one moment the game window may retake the front: a race
-       starting (its input capture resumes with it). Loads, resets and
-       menus never raise it (see cover_monitor). */
+    /* The moments the game window may retake the front: the start
+       countdown's 5 s mark, and then the race starting (its input capture
+       resumes with it). Loads, resets and menus never raise it (see
+       cover_monitor). */
     {
         static int race_was_active;
         int race_now = ad_in_race_now();
-        if (race_now && !race_was_active) focus_game_window();
+        if (countdown_focus_take()) focus_game_window("start countdown 5");
+        if (race_now && !race_was_active) {
+            focus_game_window("race start");
+            countdown_watch_race_start();
+        }
         race_was_active = race_now;
         cursor_idle_drive(race_now);
         focus_log();
@@ -4536,7 +4622,8 @@ static PresentFn g_present;
 static volatile LONG g_inflight, g_unloading;
 static int overlay_fault(EXCEPTION_POINTERS *info) {
     say("overlay fault at %p (eip %p), dll base %p",
-        info->ExceptionRecord->ExceptionAddress, (void *)(UINT_PTR)info->ContextRecord->Eip, (void *)g_module);
+        info->ExceptionRecord->ExceptionAddress, (void *)(UINT_PTR)info->ContextRecord->Eip,
+        (void *)g_module);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 static BYTE *g_hotpatched;     /* the hooked function, if hot-patched */
@@ -4854,8 +4941,8 @@ static void movie_patch_size(void) {
         if (!peek(g_movie_pass + 0x64, &owner, 4) || owner != g_movie_obj) g_movie_pass = 0;
     }
     __try {
-        memcpy((void *)(UINT_PTR)(g_movie_obj + 0x64), want, sizeof want);
-        if (g_movie_pass) memcpy((void *)(UINT_PTR)(g_movie_pass + 0x4c), want, sizeof want);
+        g_memcpy((void *)(UINT_PTR)(g_movie_obj + 0x64), want, sizeof want);
+        if (g_movie_pass) g_memcpy((void *)(UINT_PTR)(g_movie_pass + 0x4c), want, sizeof want);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
@@ -4870,27 +4957,39 @@ static void movie_patch_size(void) {
         if (!VirtualQuery((void *)(UINT_PTR)at, &mbi, sizeof mbi)) break;
         DWORD base = (DWORD)(UINT_PTR)mbi.BaseAddress, end = base + (DWORD)mbi.RegionSize;
         if (end <= at) break;
-        if (mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD)) {
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) &&
+            (mbi.Protect & 0xFF) != PAGE_NOACCESS) {
             DWORD to = end < hi ? end : hi;
             DWORD found = 0, fw = 0, fh = 0;
-            __try {
-                for (DWORD p = (at + 3) & ~3u; p + 4 <= to; p += 4) {
-                    if (*(volatile DWORD *)(UINT_PTR)p != g_movie_obj) continue;
-                    DWORD w = *(volatile DWORD *)(UINT_PTR)(p - 0x18);
-                    DWORD h = *(volatile DWORD *)(UINT_PTR)(p - 0x14);
+            DWORD buf[4096];
+            DWORD start = (at + 3) & ~3u;
+            for (DWORD pos = start; !found && pos + 4 <= to;) {
+                DWORD chunk = to - pos < sizeof buf ? to - pos : (DWORD)sizeof buf;
+                SIZE_T got = read_mem(pos, buf, chunk);
+                size_t cnt = got / 4;
+                for (size_t k = 0; k < cnt; k++) {
+                    DWORD p = pos + (DWORD)(4 * k);
+                    if (p + 4 > to || buf[k] != g_movie_obj) continue;
+                    DWORD w = 0, h = 0;
+                    if (p < 0x18 || !peek(p - 0x18, &w, 4) || !peek(p - 0x14, &h, 4)) continue;
                     if ((w == 512 && h == 288) || (w == g_movie_want_w && h == g_movie_want_h)) {
-                        found = p - 0x64, fw = w, fh = h;
+                        found = p - 0x64;
+                        fw = w;
+                        fh = h;
                         break;
                     }
                 }
-            } __except (EXCEPTION_EXECUTE_HANDLER) { /* a page that does not read */ }
+                DWORD step = chunk & ~3u;
+                if (!step) break;
+                pos += step;
+            }
             if (found) {
                 g_movie_pass = found;
                 say("HUD pass at %p: %lux%lu -> %lux%lu", (void *)(UINT_PTR)g_movie_pass,
                     (unsigned long)fw, (unsigned long)fh, (unsigned long)g_movie_want_w,
                     (unsigned long)g_movie_want_h);
                 __try {
-                    memcpy((void *)(UINT_PTR)(g_movie_pass + 0x4c), want, sizeof want);
+                    g_memcpy((void *)(UINT_PTR)(g_movie_pass + 0x4c), want, sizeof want);
                 } __except (EXCEPTION_EXECUTE_HANDLER) { }
                 return;
             }
@@ -5174,6 +5273,7 @@ static void overlay_cleanup(void) {
     for (int i = 0; i < 100 && (g_map_rt || g_texture); i++) Sleep(10);
     if (g_map_rt) say("map render target not released (no frame drawn): a Reset will fail");
     g_unloading = 1;
+    ui_hooks_uninstall();
     unhook();
     for (int i = 0; i < 400 && (g_inflight || g_ad_inflight || g_cursor_inflight); i++) Sleep(5);
     Sleep(50);
