@@ -35,10 +35,11 @@ typedef int (WSAAPI *WsaSendToFn)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const
 static SendToFn g_sendto;
 static WsaSendToFn g_wsa_sendto;
 
-#define STOLEN 6 /* the prologue a jmp replaces */
+#define STOLEN 6 /* the most a jmp replaces; see patch() */
 #define HOOKS 2
 static BYTE *g_hooked[HOOKS];
 static BYTE g_saved[HOOKS][STOLEN];
+static int g_stolen[HOOKS];
 static BYTE *g_trampolines; /* per hook: the prologue, then a jmp back */
 static int g_hook_count, g_tried;
 
@@ -348,33 +349,37 @@ static int WSAAPI hook_wsa_sendto(SOCKET s, LPWSABUF bufs, DWORD n, LPDWORD sent
 }
 
 /* Redirects a ws2_32 function to `hook`; *orig then calls the real one.
-   Wine's builtins begin `push ebp; mov ebp, esp; sub esp, n` or `push ebp;
-   mov ecx, n`: six bytes with nothing position-dependent, which a trampoline
-   can run elsewhere. Anything else is left alone. */
+   Windows' begins `mov edi, edi; push ebp; mov ebp, esp` (five bytes); Wine's
+   builtins begin `push ebp; mov ebp, esp; sub esp, n` or `push ebp; mov ecx, n`
+   (six). Neither holds anything position-dependent, so a trampoline can run it
+   elsewhere. Anything else is left alone. */
 static void patch(HMODULE module, const char *name, void *hook, void **orig) {
     BYTE *f = (BYTE *)GetProcAddress(module, name);
     DWORD old;
+    int hotpatch = f && !memcmp(f, "\x8B\xFF\x55\x8B\xEC", 5);
     int framed = f && f[0] == 0x55 && f[1] == 0x89 && f[2] == 0xE5 && f[3] == 0x83 && f[4] == 0xEC;
     int counted = f && f[0] == 0x55 && f[1] == 0xB9;
-    if (!framed && !counted) {
+    if (!hotpatch && !framed && !counted) {
         say("map feed: %s does not start as expected, not hooked", name);
         return;
     }
     if (g_hook_count >= HOOKS || !g_trampolines) return;
+    int stolen = hotpatch ? 5 : STOLEN;
     BYTE *t = g_trampolines + 16 * g_hook_count;
-    memcpy(t, f, STOLEN);
-    t[STOLEN] = 0xE9;
-    *(LONG *)(t + STOLEN + 1) = (LONG)((f + STOLEN) - (t + STOLEN + 5));
+    memcpy(t, f, (size_t)stolen);
+    t[stolen] = 0xE9;
+    *(LONG *)(t + stolen + 1) = (LONG)((f + stolen) - (t + stolen + 5));
     FlushInstructionCache(GetCurrentProcess(), t, 16);
-    if (!VirtualProtect(f, STOLEN, PAGE_EXECUTE_READWRITE, &old)) return;
+    if (!VirtualProtect(f, (size_t)stolen, PAGE_EXECUTE_READWRITE, &old)) return;
     *orig = t; /* before the jmp goes in: a call may come at once */
-    memcpy(g_saved[g_hook_count], f, STOLEN);
+    memcpy(g_saved[g_hook_count], f, (size_t)stolen);
+    g_stolen[g_hook_count] = stolen;
     g_hooked[g_hook_count++] = f;
     BYTE jump[STOLEN] = {0xE9, 0, 0, 0, 0, 0x90};
     *(LONG *)(jump + 1) = (LONG)((BYTE *)hook - (f + 5));
-    memcpy(f, jump, STOLEN);
-    VirtualProtect(f, STOLEN, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), f, STOLEN);
+    memcpy(f, jump, (size_t)stolen);
+    VirtualProtect(f, (size_t)stolen, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), f, (size_t)stolen);
     say("map feed: hooked %s", name);
 }
 
@@ -396,10 +401,11 @@ void mapfeed_unhook(void) {
     while (g_hook_count) {
         DWORD old;
         BYTE *f = g_hooked[--g_hook_count];
-        if (VirtualProtect(f, STOLEN, PAGE_EXECUTE_READWRITE, &old)) {
-            memcpy(f, g_saved[g_hook_count], STOLEN);
-            VirtualProtect(f, STOLEN, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), f, STOLEN);
+        size_t stolen = (size_t)g_stolen[g_hook_count];
+        if (VirtualProtect(f, stolen, PAGE_EXECUTE_READWRITE, &old)) {
+            memcpy(f, g_saved[g_hook_count], stolen);
+            VirtualProtect(f, stolen, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), f, stolen);
         }
     }
     if (g_own != INVALID_SOCKET) closesocket(g_own);
