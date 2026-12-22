@@ -367,14 +367,43 @@ static LONG WINAPI th_crash_filter(EXCEPTION_POINTERS *ep) {
     mei.ExceptionPointers = ep;
     mei.ClientPointers = FALSE;
     if (write_dump(GetCurrentProcess(), GetCurrentProcessId(), file,
-                   (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
-                                   MiniDumpWithIndirectlyReferencedMemory),
+                   /* all memory: a corrupted object is only understood with
+                                      what surrounds it */
+                   (MINIDUMP_TYPE)(MiniDumpWithFullMemory | MiniDumpWithThreadInfo |
+                                   MiniDumpWithUnloadedModules),
                    &mei, NULL, NULL))
         say("crash: dump written to %s", path);
     else
         say("crash: dump failed (error %lu)", GetLastError());
     CloseHandle(file);
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+/* The registers, and every value on the stack that follows a call in the
+   game's code: roughly the call chain, without symbols. */
+static void th_say_stack(const CONTEXT *c, UINT_PTR base) {
+    MEMORY_BASIC_INFORMATION m;
+    const UINT_PTR *sp = (const UINT_PTR *)c->Esp, *end;
+    char line[256];
+    int used = 0, found = 0;
+    say("crash: eax %08lx ebx %08lx ecx %08lx edx %08lx esi %08lx edi %08lx ebp %08lx esp %08lx", c->Eax, c->Ebx,
+        c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
+    if (!VirtualQuery(sp, &m, sizeof m)) return;
+    end = (const UINT_PTR *)((const BYTE *)m.BaseAddress + m.RegionSize);
+    for (; sp < end && sp < (const UINT_PTR *)c->Esp + 2048 && found < 32; sp++) {
+        const BYTE *r = (const BYTE *)*sp;
+        /* the game's .text; call rel32, or call through a register or memory */
+        if (*sp < base + 0x1007 || *sp >= base + 0x79b000) continue;
+        if (!(r[-5] == 0xE8 || (r[-2] == 0xFF && (r[-1] & 0xF8) == 0xD0) ||
+              (r[-3] == 0xFF && (r[-2] & 0xF8) == 0x50) || (r[-6] == 0xFF && (r[-5] & 0xF8) == 0x90)))
+            continue;
+        used += snprintf(line + used, sizeof line - (size_t)used, " %lx", (unsigned long)(*sp - base));
+        if (++found % 8 == 0) {
+            say("crash: stack%s", line);
+            used = 0;
+        }
+    }
+    if (used) say("crash: stack%s", line);
 }
 
 /* The unhandled filter above can be replaced by the game's own, which left a
@@ -395,6 +424,10 @@ static LONG WINAPI th_crash_first(EXCEPTION_POINTERS *ep) {
     seen[used++] = at;
     say("crash: access violation at game+0x%lx %s address %08lx", (unsigned long)(at - base),
         r->ExceptionInformation[0] ? "writing" : "reading", (unsigned long)r->ExceptionInformation[1]);
+    th_say_stack(ep->ContextRecord, base);
+    /* The game's own filter replaces ours, so the dump is written here, for
+       the first such violation only (the filter runs once). */
+    th_crash_filter(ep);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
