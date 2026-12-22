@@ -312,6 +312,23 @@ static int read_progress(Progress *out, int max) {
     return (int)n;
 }
 
+/* The lap total more than half of the cars with a sane one hold, two at
+   least; 0 when they do not agree. */
+static int common_total_laps(const Progress *p, int n) {
+    int sane = 0, best = 0, best_count = 0;
+    for (int i = 0; i < n; i++) {
+        if (p[i].own_total <= 0 || p[i].own_total >= 100) continue;
+        sane++;
+        int count = 0;
+        for (int j = 0; j < n; j++) count += p[j].own_total == p[i].own_total;
+        if (count > best_count) {
+            best = p[i].own_total;
+            best_count = count;
+        }
+    }
+    return best_count >= 2 && best_count * 2 > sane ? best : 0;
+}
+
 /* Gear and RPM come from the engine sound's own gearbox (docs/game-internals.md,
    "Gear and engine RPM"): one audio state per engine-sound settings index;
    the player's is the one whose speed matches the car's. */
@@ -3173,7 +3190,17 @@ static float build_standings(float px, float py, float ui, const Car *cars, int 
            race fallback: that is a drone's 1, and clamping to it froze
            the display at LAP 1 while laps kept counting. */
         if (have) {
-            if (mine->own_total > 0 && mine->own_total < 100) laps_total = mine->own_total;
+            /* The local car's own total can be a plausible wrong number (7
+               in a 3-lap hosted race, 2026-12-22): the others outvote it. */
+            int common = common_total_laps(progress, n);
+            static int logged_own = -1, logged_common = -1;
+            if (mine->own_total != logged_own || common != logged_common) {
+                say("lap total: own %d, most cars %d (of %d)", mine->own_total, common, n);
+                logged_own = mine->own_total;
+                logged_common = common;
+            }
+            if (mine->own_total > 0 && mine->own_total < 100)
+                laps_total = common > 0 ? common : mine->own_total;
             else if (mine->own_total <= 0 && total_laps > 0 && total_laps < 100) laps_total = total_laps;
             if (laps_total > 0 && lap > laps_total) lap = laps_total;
         }

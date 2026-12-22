@@ -123,7 +123,7 @@ its text is drawn at full resolution; the movie itself is untouched, so its
 animations and the power level are exactly the game's.
 
 - **Top left: the race.** Lap (laps completed + 1, of the lap count at
-  `cLaps+0x8C`; both match the game's own HUD), race time, a bar with
+  `cLaps+0x8C`, outvoted by the count most cars hold; both match the game's own HUD), race time, a bar with
   every car's progress along the lap, and the live standings with each car's
   gap to you (metres, or yards and miles with mph; laps past a lap; + behind
   you, - ahead). Car colours are the map's everywhere: grey AI, pink
