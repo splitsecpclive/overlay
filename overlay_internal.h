@@ -52,6 +52,45 @@ void ui_hooks_uninstall(void);
 void maybe_hook_bind(void);
 void bind_unhook(void);
 
+/* mapfeed.c */
+#define MAPFEED_NODES 1024
+#define MAPFEED_LINKS 2048
+typedef struct {
+    int index, flags; /* 1 provisional, 2 edges measured */
+    float confidence, origin[3], a[3], b[3];
+} ServerNode;
+typedef struct {
+    unsigned generation, matches;
+    int track, n, links;
+    ServerNode node[MAPFEED_NODES];
+    unsigned short from[MAPFEED_LINKS], to[MAPFEED_LINKS];
+} ServerMap;
+void maybe_hook_mapfeed(void);
+void maybe_hook_gamelog(void);
+void gamelog_unhook(void);
+void mapfeed_unhook(void);
+void mapfeed_reset(void);
+void mapfeed_copy(ServerMap *out, unsigned *generation);
+/* A car the server drives: where it means it to be, in the map's frame. */
+typedef struct {
+    unsigned pid;
+    int node;
+    float pos[3], target[2], yaw, speed;
+} ServerCar;
+#define MAPFEED_CARS 8
+int mapfeed_cars(ServerCar *out); /* 0 once the answers stop */
+/* Where the game has the other players' cars, in the map's frame, sent with
+   the next requests. */
+typedef struct {
+    unsigned char slot;
+    char name[16];
+    float pos[3];
+} SeenCar;
+void mapfeed_report(const SeenCar *cars, int n);
+/* The track links the game has closed, as node pairs, sent now and then. */
+#define MAPFEED_CLOSED 320
+void mapfeed_closed(const unsigned short (*links)[2], int n);
+
 /* boot.c */
 void maybe_boot_start(void);
 void maybe_hook_xinput(void);

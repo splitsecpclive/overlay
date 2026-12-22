@@ -788,6 +788,51 @@ static int ui_indexed(const char *name) {
            strstr(name, "SetTrack") || strstr(name, "SetNew");
 }
 
+/* Every change of the countdown, as the game sets it, appended to
+   countdown.log beside the game, and overlay.state rewritten on the next
+   frame: the state file alone is only written every 15 frames and keeps one
+   value. Per movie, since more than one can call SetCountdown. */
+static volatile LONG g_state_now;
+
+static void countdown_log(DWORD movie, const char *val) {
+    static struct {
+        DWORD movie;
+        char val[64];
+    } last[8];
+    static int used, next, lines;
+    static FILE *file;
+    char now[64], path[MAX_PATH];
+    SYSTEMTIME t;
+    int i;
+    snprintf(now, sizeof now, "%s", val);
+    EnterCriticalSection(&g_ui_cs);
+    for (i = 0; i < used && last[i].movie != movie; i++) {}
+    if (i == used) { /* a new movie with every lobby: the oldest makes way */
+        if (used < 8)
+            used++;
+        else
+            i = next = (next + 1) % 8;
+        last[i].movie = movie;
+        last[i].val[0] = 0;
+    }
+    if (strcmp(last[i].val, now) && lines < 20000) {
+        strcpy(last[i].val, now);
+        if (!file) {
+            snprintf(path, sizeof path, "%s\\countdown.log", g_dir);
+            file = fopen(path, "w");
+        }
+        if (file) {
+            GetLocalTime(&t);
+            fprintf(file, "%02u:%02u:%02u.%03u frame=%d movie=%08lx %s\n", t.wHour, t.wMinute, t.wSecond,
+                    t.wMilliseconds, g_key_frame, movie, now);
+            fflush(file);
+            lines++;
+        }
+        InterlockedExchange(&g_state_now, 1);
+    }
+    LeaveCriticalSection(&g_ui_cs);
+}
+
 static int __fastcall ui_inv_hook(void *self, void *edx, const char *name, void *ret, const void *args, int n) {
     char val[160], one[64], key[100], first[40];
     int i, len = 0, r;
@@ -800,6 +845,8 @@ static int __fastcall ui_inv_hook(void *self, void *edx, const char *name, void 
         if (!i) snprintf(first, sizeof first, "%s", one);
         len += snprintf(val + len, sizeof val - (size_t)len, "%s%s", i ? " | " : "", one);
     }
+    if (name && !IsBadReadPtr(name, 1) && !strcmp(name, "_root.SetCountdown"))
+        countdown_log((DWORD)(UINT_PTR)self, val);
     r = g_ui_inv_orig(self, edx, name, ret, args, n);
     if (name && !IsBadReadPtr(name, 1)) {
         if (strstr(name, "Get") && ret) {
@@ -1720,7 +1767,11 @@ static void keys_load(void) {
 void keys_drive(void) {
     DWORD now = GetTickCount();
     g_key_frame++;
+#ifdef OVERLAY_DEV
+    if (InterlockedExchange(&g_state_now, 0) || g_key_frame % 15 == 0) state_write();
+#else
     if (g_key_frame % 15 == 0) state_write();
+#endif
     if (g_key_frame % 15 == 7) state_dump();
     if (g_key_state == 0) {
         if (g_key_frame % 10 == 0) keys_load();

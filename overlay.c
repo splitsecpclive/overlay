@@ -1614,7 +1614,10 @@ static void read_track_graph(void) {
     if (!nodes || !links) return;
     static DWORD last_nodes;
     int new_graph = nodes != last_nodes;
-    if (new_graph) g_sections_count = 0; /* a new race: number its sections afresh */
+    if (new_graph) {
+        g_sections_count = 0; /* a new race: number its sections afresh */
+        mapfeed_reset();
+    }
     last_nodes = nodes;
     int n = 0, m = 0;
     for (; n < MAX_NODES; n++) {
@@ -1673,6 +1676,17 @@ static void read_track_graph(void) {
                 changed = 1;
             }
     }
+#ifdef OVERLAY_DEV
+    {   /* Each link that opens or closes, by its nodes, to check what the
+           server learned of the power plays against. */
+        static BYTE was[MAX_NODES];
+        if (g_track.from_game && g_track.n == n && g_track.links == m)
+            for (int l = 0; l < m; l++)
+                if (was[l] != g_track.drivable[l])
+                    say("road: link %d->%d %s", g_track.a[l], g_track.b[l], g_track.drivable[l] ? "opened" : "closed");
+        memcpy(was, g_track.drivable, (size_t)m);
+    }
+#endif
     static int last_drivable = -1;
     int drivable = 0;
     for (int l = 0; l < m; l++) drivable += g_track.drivable[l];
@@ -1750,6 +1764,7 @@ static int under_track(const Car *c) {
 typedef struct {
     float eye[3], right[3], up[3], dir[3];
     float f, cx, cy, far_z;
+    int map; /* the minimap's view */
 } View;
 
 static void to_view(const View *v, const float *p, float *o) {
@@ -1784,6 +1799,636 @@ static void world_line(const View *v, const float *p, const float *q, float widt
     to_screen(v, b, s1);
     line(g_world_layer, s0[0], s0[1], s1[0], s1[1], width, fade(v, c, a[2] < b[2] ? a[2] : b[2]));
 }
+
+/* The server's solved map over the game's graph, to show where it is wrong:
+   its centre line and road widths in magenta, and a red tie from a node it
+   places more than 5 m off to where the game has it. Its positions are
+   relative to its own first node, so it is shifted by the median difference
+   first. */
+static ServerMap g_server_map;
+static unsigned g_server_seen;
+static float g_server_off[3];
+static int g_server_at[MAPFEED_NODES]; /* node index -> entry + 1 */
+
+static int by_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void server_align(void) {
+    static float d[3][MAPFEED_NODES], err[MAPFEED_NODES];
+    const ServerMap *m = &g_server_map;
+    int n = 0, off5 = 0;
+    memset(g_server_at, 0, sizeof g_server_at);
+    for (int i = 0; i < m->n; i++) {
+        int k = m->node[i].index;
+        g_server_at[k] = i + 1;
+        if (k >= g_track.n) continue;
+        for (int c = 0; c < 3; c++) d[c][n] = g_track.centre[k][c] - m->node[i].origin[c];
+        n++;
+    }
+    if (!n) return;
+    for (int c = 0; c < 3; c++) {
+        qsort(d[c], (size_t)n, sizeof(float), by_float);
+        g_server_off[c] = d[c][n / 2];
+    }
+    n = 0;
+    for (int i = 0; i < m->n; i++) {
+        int k = m->node[i].index;
+        if (k >= g_track.n) continue;
+        float sum = 0;
+        for (int c = 0; c < 3; c++) {
+            float e = m->node[i].origin[c] + g_server_off[c] - g_track.centre[k][c];
+            sum += e * e;
+        }
+        err[n] = sqrtf(sum);
+        off5 += err[n] > 5;
+        n++;
+    }
+    qsort(err, (size_t)n, sizeof(float), by_float);
+    say("map feed: %d of the game's %d nodes placed; error median %.1f m, 90%% under %.1f m, worst %.1f m, %d over 5 m",
+        n, g_track.n, err[n / 2], err[n * 9 / 10], err[n - 1], off5);
+}
+
+#ifdef OVERLAY_DEV
+/* What the game collides with, read live from its Havok 5.5 world (checked in
+   a Downtown detonator lap, 2026-12-22: power plays move bodies, here a
+   dropped crane piece and collapsing footbridges, and add debris). The world
+   pointer is static; bodies hang off its simulation islands. Walls of the
+   mesh shapes are drawn by their foot, other shapes as boxes, and a body that
+   has left where it was first seen in its own colour. */
+#define HK_WORLD 0x00D9A1F8u
+#define WALL_MESHES 64
+#define WALL_BODIES 1024
+/* Around your car: how far the map and the screen show walls and boxes, how
+   far above or below a wall may stand, and how many edges one view takes. */
+#define WALL_RANGE 100.0f
+#define WALL_RANGE_SCREEN 45.0f
+#define WALL_BOXES 400
+typedef struct { DWORD body, shape; float at[3]; int moved; } WallBody;
+static DWORD g_wall_mesh[WALL_MESHES];
+static WallBody g_wall_body[WALL_BODIES];
+static int g_wall_meshes, g_wall_bodies;
+static DWORD g_wall_world;
+static float g_wall_from[3]; /* your car: set before drawing */
+static int g_wall_screen;
+/* Boxes wait until every wall near you is known. */
+static struct { float t[16], centre[3], half[3], width; DWORD colour; int flagged; } g_wall_box[WALL_BOXES];
+static int g_wall_box_count;
+
+/* What can be seen from your car: rays against every triangle of the fixed
+   meshes, found through a grid seen from above. */
+#define SIGHT_CELL 8.0f
+#define SIGHT_SIDE 512
+#define SIGHT_TRIS 600000
+static float (*g_tri)[9];
+static int g_tri_count, g_tri_room;
+static int *g_cell_start, *g_cell_tri;
+static float g_grid_x, g_grid_z;
+static int g_grid_w, g_grid_h, g_grid_of; /* triangles the grid was built from */
+
+static void sight_forget(void) {
+    free(g_tri);
+    free(g_cell_start);
+    free(g_cell_tri);
+    g_tri = NULL;
+    g_cell_start = g_cell_tri = NULL;
+    g_tri_count = g_tri_room = g_grid_of = g_grid_w = g_grid_h = 0;
+}
+
+static void sight_add(const float *a, const float *b, const float *c) {
+    if (g_tri_count == g_tri_room) {
+        int room = g_tri_room ? g_tri_room * 2 : 4096;
+        if (room > SIGHT_TRIS) return;
+        float(*more)[9] = (float(*)[9])realloc(g_tri, (size_t)room * sizeof *more);
+        if (!more) return;
+        g_tri = more;
+        g_tri_room = room;
+    }
+    float *t = g_tri[g_tri_count++];
+    memcpy(t, a, 12);
+    memcpy(t + 3, b, 12);
+    memcpy(t + 6, c, 12);
+}
+
+static int sight_cell(float v, float origin, int cells) {
+    int i = (int)floorf((v - origin) / SIGHT_CELL);
+    return i < 0 ? 0 : i >= cells ? cells - 1 : i;
+}
+
+/* Every cell a triangle's bounds touch lists it. Only the window `from` to
+   `till` (x, z) is gridded: the collision meshes include backdrop kilometres
+   out. */
+static int sight_outside(const float *t, const float *from, const float *till) {
+    return fmaxf(t[0], fmaxf(t[3], t[6])) < from[0] || fminf(t[0], fminf(t[3], t[6])) > till[0] ||
+           fmaxf(t[2], fmaxf(t[5], t[8])) < from[1] || fminf(t[2], fminf(t[5], t[8])) > till[1];
+}
+
+static void sight_build(const float *from, const float *till) {
+    if (g_grid_of == g_tri_count) return;
+    g_grid_of = g_tri_count;
+    free(g_cell_start);
+    free(g_cell_tri);
+    g_cell_start = g_cell_tri = NULL;
+    g_grid_x = from[0];
+    g_grid_z = from[1];
+    float wide = (till[0] - from[0]) / SIGHT_CELL, high = (till[1] - from[1]) / SIGHT_CELL;
+    if (!(wide >= 0.0f && wide < SIGHT_SIDE && high >= 0.0f && high < SIGHT_SIDE)) return;
+    g_grid_w = (int)wide + 1;
+    g_grid_h = (int)high + 1;
+    int cells = g_grid_w * g_grid_h;
+    g_cell_start = (int *)calloc((size_t)cells + 1, sizeof(int));
+    if (!g_cell_start) return;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < g_tri_count; i++) {
+            const float *t = g_tri[i];
+            if (sight_outside(t, from, till)) continue;
+            float x0 = fminf(t[0], fminf(t[3], t[6])), x1 = fmaxf(t[0], fmaxf(t[3], t[6]));
+            float z0 = fminf(t[2], fminf(t[5], t[8])), z1 = fmaxf(t[2], fmaxf(t[5], t[8]));
+            for (int z = sight_cell(z0, g_grid_z, g_grid_h); z <= sight_cell(z1, g_grid_z, g_grid_h); z++)
+                for (int x = sight_cell(x0, g_grid_x, g_grid_w); x <= sight_cell(x1, g_grid_x, g_grid_w); x++) {
+                    int c = z * g_grid_w + x;
+                    if (!pass)
+                        g_cell_start[c]++;
+                    else
+                        g_cell_tri[--g_cell_start[c]] = i;
+                }
+        }
+        if (!pass) {
+            for (int c = 1; c <= cells; c++) g_cell_start[c] += g_cell_start[c - 1];
+            g_cell_tri = (int *)malloc(((size_t)g_cell_start[cells] + 1) * sizeof(int));
+            if (!g_cell_tri) {
+                free(g_cell_start);
+                g_cell_start = NULL;
+                return;
+            }
+        }
+    }
+}
+
+/* Where along `d` from `o` the plane of triangle `t` is. */
+static float sight_along(const float *t, const float *o, const float *d) {
+    float e1[3] = {t[3] - t[0], t[4] - t[1], t[5] - t[2]}, e2[3] = {t[6] - t[0], t[7] - t[1], t[8] - t[2]};
+    float x = e1[1] * e2[2] - e1[2] * e2[1], y = e1[2] * e2[0] - e1[0] * e2[2], z = e1[0] * e2[1] - e1[1] * e2[0];
+    return ((t[0] - o[0]) * x + (t[1] - o[1]) * y + (t[2] - o[2]) * z) / (d[0] * x + d[1] * y + d[2] * z);
+}
+
+/* Whether the segment from `o` along `d` meets triangle `t` before `end` of
+   its length. */
+static int sight_blocked_by(const float *t, const float *o, const float *d, float end) {
+    float e1[3] = {t[3] - t[0], t[4] - t[1], t[5] - t[2]}, e2[3] = {t[6] - t[0], t[7] - t[1], t[8] - t[2]};
+    float p[3] = {d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]};
+    float det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+    if (fabsf(det) < 1e-6f) return 0;
+    float s[3] = {o[0] - t[0], o[1] - t[1], o[2] - t[2]};
+    float u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) / det;
+    if (u < 0.0f || u > 1.0f) return 0;
+    float q[3] = {s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2], s[0] * e1[1] - s[1] * e1[0]};
+    float v = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) / det;
+    if (v < 0.0f || u + v > 1.0f) return 0;
+    float along = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) / det;
+    return along > 0.001f && along < end;
+}
+
+static int sight_upright(const float *t) {
+    float e1[3] = {t[3] - t[0], t[4] - t[1], t[5] - t[2]}, e2[3] = {t[6] - t[0], t[7] - t[1], t[8] - t[2]};
+    float x = e1[1] * e2[2] - e1[2] * e2[1], y = e1[2] * e2[0] - e1[0] * e2[2], z = e1[0] * e2[1] - e1[1] * e2[0];
+    return y * y < 0.25f * (x * x + y * y + z * z);
+}
+
+/* How far along the segment from `from` to `to` the first face is, as a
+   fraction, or 1: any face, or only upright ones. Walks the grid cells under
+   the line. */
+static float sight_first(const float *from, const float *to, int walls) {
+    if (!g_cell_start) return 1.0f;
+    float d[3] = {to[0] - from[0], to[1] - from[1], to[2] - from[2]};
+    float best = 1.0f;
+    int x = (int)floorf((from[0] - g_grid_x) / SIGHT_CELL), z = (int)floorf((from[2] - g_grid_z) / SIGHT_CELL);
+    int sx = d[0] > 0 ? 1 : -1, sz = d[2] > 0 ? 1 : -1;
+    float dx = fabsf(d[0]) > 1e-6f ? SIGHT_CELL / fabsf(d[0]) : 1e30f;
+    float dz = fabsf(d[2]) > 1e-6f ? SIGHT_CELL / fabsf(d[2]) : 1e30f;
+    float nx = fabsf(d[0]) > 1e-6f ? (g_grid_x + (float)(x + (sx > 0)) * SIGHT_CELL - from[0]) / d[0] : 1e30f;
+    float nz = fabsf(d[2]) > 1e-6f ? (g_grid_z + (float)(z + (sz > 0)) * SIGHT_CELL - from[2]) / d[2] : 1e30f;
+    for (int step = 0; step < 2 * SIGHT_SIDE; step++) {
+        if (x >= 0 && x < g_grid_w && z >= 0 && z < g_grid_h) {
+            int c = z * g_grid_w + x;
+            for (int i = g_cell_start[c]; i < g_cell_start[c + 1]; i++) {
+                const float *t = g_tri[g_cell_tri[i]];
+                if ((!walls || sight_upright(t)) && sight_blocked_by(t, from, d, best)) best = sight_along(t, from, d);
+            }
+        }
+        if (fminf(nx, nz) > best) break;
+        if (nx < nz)
+            x += sx, nx += dx;
+        else
+            z += sz, nz += dz;
+    }
+    return best;
+}
+
+/* Nothing between the two points, short of the last 0.4 m (the thing looked
+   at). */
+static int sight_clear(const float *from, const float *to) {
+    float x = to[0] - from[0], y = to[1] - from[1], z = to[2] - from[2];
+    float length = sqrtf(x * x + y * y + z * z);
+    return length < 0.5f || sight_first(from, to, 0) >= 1.0f - 0.4f / length;
+}
+
+/* The class from MSVC's run-time type information. */
+static void hk_class(DWORD object, char *out, int size) {
+    DWORD vt = word(object), type = vt ? word(word(vt - 4) + 12) : 0;
+    out[0] = 0;
+    if (type && peek(type + 8, out, (DWORD)size - 1)) out[size - 1] = 0;
+    else out[0] = 0;
+}
+
+/* A point of a body's own frame in the world: t holds the three columns of
+   the rotation and the position, four floats each. */
+static void hk_place(const float *t, const float *p, float *out) {
+    for (int k = 0; k < 3; k++) out[k] = t[12 + k] + t[k] * p[0] + t[4 + k] * p[1] + t[8 + k] * p[2];
+}
+
+/* A box as triangles: corners 0-7 by bit (x, y, z). */
+static void sight_box(const float (*corner)[3]) {
+    static const int face[6][4] = {{0, 2, 6, 4}, {1, 3, 7, 5}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 1, 3, 2}, {4, 5, 7, 6}};
+    for (int f = 0; f < 6; f++) {
+        sight_add(corner[face[f][0]], corner[face[f][1]], corner[face[f][2]]);
+        sight_add(corner[face[f][0]], corner[face[f][2]], corner[face[f][3]]);
+    }
+}
+
+/* The other half of a mesh shape: lists of convex shapes, which is what the
+   roadside furniture (rails, posts) is made of. Each as its bounding box. */
+static void wall_pieces(DWORD shape, const float *place) {
+    DWORD parts = word(shape + 88), n = word(shape + 92);
+    for (DWORD p = 0; parts && p < n && p < 256; p++) {
+        float part[16];
+        DWORD list = word(parts + 64 * p + 16), count = word(parts + 64 * p + 20);
+        if (!peek(parts + 64 * p, part, sizeof part)) break;
+        const float *q = part + 8, *move = part + 12;
+        for (DWORD i = 0; list && i < count && i < 2048; i++) {
+            DWORD piece = word(list + 4 * i);
+            float own[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, half[3], centre[3] = {0};
+            char type[48];
+            hk_class(piece, type, sizeof type);
+            if (strstr(type, "hkpConvexTransformShape")) {
+                if (!peek(piece + 32, own, sizeof own)) continue;
+                piece = word(piece + 24);
+                hk_class(piece, type, sizeof type);
+            }
+            int hull = strstr(type, "hkpConvexVerticesShape") != NULL;
+            if (!hull && !strstr(type, "hkpBoxShape")) continue;
+            if (!peek(piece + 32, half, 12) || (hull && !peek(piece + 48, centre, 12))) continue;
+            float corner[8][3];
+            for (int c = 0; c < 8; c++) {
+                float local[3], in_part[3], turned[3], cross[3];
+                for (int k = 0; k < 3; k++) local[k] = centre[k] + ((c >> k & 1) ? half[k] : -half[k]);
+                hk_place(own, local, in_part);
+                /* by the part's quaternion, then its offset */
+                for (int k = 0; k < 3; k++) {
+                    int a = (k + 1) % 3, b = (k + 2) % 3;
+                    cross[k] = 2.0f * (q[a] * in_part[b] - q[b] * in_part[a]);
+                }
+                for (int k = 0; k < 3; k++) {
+                    int a = (k + 1) % 3, b = (k + 2) % 3;
+                    turned[k] = in_part[k] + q[3] * cross[k] + q[a] * cross[b] - q[b] * cross[a] + move[k];
+                }
+                hk_place(place, turned, corner[c]);
+            }
+            sight_box((const float (*)[3])corner);
+        }
+    }
+}
+
+/* A fixed mesh's triangles, kept in the world: what hides things and where
+   the road ends. Each shape once; they do not change. */
+static void wall_mesh(DWORD shape, const float *place) {
+    for (int i = 0; i < g_wall_meshes; i++)
+        if (g_wall_mesh[i] == shape) return;
+    if (g_wall_meshes == WALL_MESHES) return;
+    g_wall_mesh[g_wall_meshes++] = shape;
+    wall_pieces(shape, place);
+    DWORD parts = word(shape + 80), n = word(shape + 84);
+    for (DWORD p = 0; parts && p < n && p < 64; p++) {
+        BYTE r[64];
+        if (!peek(parts + 64 * p, r, sizeof r)) break;
+        DWORD tris = *(DWORD *)(r + 16), vb = *(DWORD *)(r + 20), vs = *(DWORD *)(r + 24);
+        DWORD nv = *(DWORD *)(r + 28), ib = *(DWORD *)(r + 48), is = *(DWORD *)(r + 52);
+        int wide = r[56] != 1; /* 32-bit indices */
+        if (!vb || !ib || vs < 12 || vs > 64 || !nv || nv > 200000 || !tris || tris > 400000 ||
+            is < (wide ? 12u : 6u) || is > 64)
+            continue;
+        BYTE *v = (BYTE *)malloc((size_t)vs * nv), *x = (BYTE *)malloc((size_t)is * tris);
+        if (v && x && peek(vb, v, vs * (nv - 1) + 12) && peek(ib, x, is * (tris - 1) + (wide ? 12 : 6)))
+            for (DWORD t = 0; t < tris; t++) {
+                float w[3][3];
+                int bad = 0;
+                for (int k = 0; k < 3; k++) {
+                    DWORD at = wide ? ((DWORD *)(x + is * t))[k] : ((WORD *)(x + is * t))[k];
+                    if (at >= nv)
+                        bad = 1;
+                    else
+                        hk_place(place, (const float *)(v + vs * at), w[k]);
+                }
+                if (!bad) sight_add(w[0], w[1], w[2]);
+            }
+        free(v);
+        free(x);
+    }
+}
+
+static void wall_box(const View *v, const float *t, const float *centre, const float *half, float width, DWORD colour) {
+    float p[8][3];
+    for (int i = 0; i < 8; i++) {
+        float local[3];
+        for (int k = 0; k < 3; k++) local[k] = centre[k] + ((i >> k & 1) ? half[k] : -half[k]);
+        hk_place(t, local, p[i]);
+    }
+    for (int i = 0; i < 8; i++)
+        for (int bit = 1; bit < 8; bit <<= 1)
+            if (!(i & bit)) world_line(v, p[i], p[i | bit], width, colour);
+}
+
+static void wall_later(const float *t, const float *centre, const float *half, float width, DWORD colour, int flagged) {
+    if (g_wall_box_count == WALL_BOXES) return;
+    int i = g_wall_box_count++;
+    memcpy(g_wall_box[i].t, t, sizeof g_wall_box[i].t);
+    memcpy(g_wall_box[i].centre, centre, 12);
+    memcpy(g_wall_box[i].half, half, 12);
+    g_wall_box[i].width = width;
+    g_wall_box[i].colour = colour;
+    /* Small scripted bits (rotor tips) are not worth showing everywhere. */
+    g_wall_box[i].flagged = flagged && fmaxf(half[0], fmaxf(half[1], half[2])) >= 0.75f;
+}
+
+/* A box as a solid, shaded brick: its six faces, far ones first. */
+static void wall_brick(const View *v, const float *t, const float *centre, const float *half, DWORD colour) {
+    static const int face[6][4] = {{0, 2, 6, 4}, {1, 3, 7, 5}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 1, 3, 2}, {4, 5, 7, 6}};
+    static const float shade[6] = {0.55f, 0.7f, 0.4f, 1.0f, 0.6f, 0.8f};
+    float screen[8][2], depth[8];
+    for (int i = 0; i < 8; i++) {
+        float local[3], world[3], seen[3];
+        for (int k = 0; k < 3; k++) local[k] = centre[k] + ((i >> k & 1) ? half[k] : -half[k]);
+        hk_place(t, local, world);
+        to_view(v, world, seen);
+        if (seen[2] < NEAR_Z || seen[2] > v->far_z) return;
+        depth[i] = seen[2];
+        to_screen(v, seen, screen[i]);
+    }
+    int order[6] = {0, 1, 2, 3, 4, 5};
+    float far_of[6];
+    for (int f = 0; f < 6; f++) far_of[f] = depth[face[f][0]] + depth[face[f][1]] + depth[face[f][2]] + depth[face[f][3]];
+    for (int i = 1; i < 6; i++)
+        for (int j = i; j > 0 && far_of[order[j]] > far_of[order[j - 1]]; j--) {
+            int swap = order[j];
+            order[j] = order[j - 1];
+            order[j - 1] = swap;
+        }
+    for (int i = 0; i < 6; i++) {
+        int f = order[i];
+        float xy[8];
+        for (int k = 0; k < 4; k++) xy[2 * k] = screen[face[f][k]][0], xy[2 * k + 1] = screen[face[f][k]][1];
+        float s = shade[f];
+        DWORD c = (colour & 0xFF000000u) | ((DWORD)((float)(colour >> 16 & 255) * s) << 16) |
+                  ((DWORD)((float)(colour >> 8 & 255) * s) << 8) | (DWORD)((float)(colour & 255) * s);
+        quad(g_world_layer, xy, fade(v, c, depth[face[f][0]]));
+    }
+}
+
+/* Far boxes first, so near bricks cover them. */
+static const View *g_brick_view;
+static int by_distance(const void *a, const void *b) {
+    const float *p = g_brick_view->eye;
+    float d[2];
+    for (int n = 0; n < 2; n++) {
+        int i = *(const int *)(n ? b : a);
+        float at[3];
+        hk_place(g_wall_box[i].t, g_wall_box[i].centre, at);
+        d[n] = (at[0] - p[0]) * (at[0] - p[0]) + (at[2] - p[2]) * (at[2] - p[2]);
+    }
+    return d[0] > d[1] ? -1 : d[0] < d[1] ? 1 : 0;
+}
+
+static void draw_body(const View *v, float ui, DWORD body) {
+    DWORD shape = word(body + 16);
+    float t[16];
+    if (!shape || !peek(body + 224, t, sizeof t) || !finite3(t + 12)) return;
+    WallBody *seen = NULL;
+    for (int i = 0; i < g_wall_bodies && !seen; i++)
+        if (g_wall_body[i].body == body) seen = &g_wall_body[i];
+    if (!seen && g_wall_bodies < WALL_BODIES) {
+        seen = &g_wall_body[g_wall_bodies++];
+        *seen = (WallBody){.body = body, .shape = shape, .at = {t[12], t[13], t[14]}};
+    }
+    char name[48] = {0}, type[48];
+    DWORD at = word(body + 112);
+    if (at && !peek(at, name, sizeof name - 1)) name[0] = 0;
+    if (seen && !seen->moved && (fabsf(t[12] - seen->at[0]) + fabsf(t[13] - seen->at[1]) + fabsf(t[14] - seen->at[2]) > 2.0f)) {
+        seen->moved = 1;
+        if (strcmp(name, "primitive"))
+            say("world: %s moved from %.0f %.0f %.0f to %.0f %.0f %.0f", name[0] ? name : "(unnamed)",
+                (double)seen->at[0], (double)seen->at[1], (double)seen->at[2], (double)t[12], (double)t[13], (double)t[14]);
+    }
+    /* Only what does not give way. A moving-physics body is pushed aside:
+       loose props (layer 2, 2 to 120 units beside a car's 1600), debris
+       (layer 18) and the cars themselves, which have their own boxes. What
+       is left is scripted or fixed, and the game's export record for a
+       scripted body (type 4, pointing back at it) has the flag its AI steers
+       around: on the road, the bus among a power play's clutter. */
+    BYTE motion = 0, avoided = 0;
+    peek(body + 216, &motion, 1);
+    DWORD record = word(body + 12);
+    if (record && word(record) == 4 && word(record + 4) == body) peek(record + 8, &avoided, 1);
+    DWORD layer = word(body + 44) & 31;
+    if (motion == 7) {
+        /* Fixed geometry, whatever its layer (the furniture is on the props'). */
+        DWORD mesh = shape;
+        hk_class(mesh, type, sizeof type);
+        if (strstr(type, "hkpMoppBvTreeShape")) {
+            mesh = word(mesh + 52);
+            hk_class(mesh, type, sizeof type);
+        }
+        if (strstr(type, "ExtendedMeshShape")) wall_mesh(mesh, t);
+    }
+    if (avoided != 1 && ((motion >= 1 && motion <= 5) || layer == 2 || layer == 18)) return;
+    /* Scripted pieces (layer 19) are what a power play throws at you. The
+       flag is what the game's AI steers around, not all that hurts: AI cars
+       regularly crash into the 14 m buses, which have it clear. Red: the AI
+       dodges it; orange: the AI drives into it. */
+    /* And what has moved since first seen (pink): in play, those are almost
+       always deadly, the still ones (blue) mostly harmless. */
+    int moved = seen && seen->moved;
+    int hazard = avoided == 1 || moved || (motion == 6 && layer == 19);
+    /* Anything else is inert until it moves (and was noted above, to tell). */
+    if (!hazard) return;
+    DWORD colour = avoided == 1 ? COL(255, 40, 40, 255)
+                   : moved      ? COL(255, 90, 255, 240)
+                                : COL(255, 150, 20, 255);
+    float width = 3.5f * ui;
+    float range = g_wall_screen ? WALL_RANGE_SCREEN : WALL_RANGE;
+    hk_class(shape, type, sizeof type);
+    if (strstr(type, "hkpMoppBvTreeShape")) {
+        shape = word(shape + 52);
+        hk_class(shape, type, sizeof type);
+    }
+    float half[4], centre[4] = {0};
+    if (strstr(type, "ExtendedMeshShape")) {
+        /* A scripted mesh is an object (a bus is one): box it whole. The
+           fixed ones are the road's own walls. */
+        if (motion == 6 || avoided == 1 || moved) {
+            if (peek(shape + 48, half, 12) && peek(shape + 64, centre, 12))
+                wall_later(t, centre, half, width, colour, hazard);
+            return;
+        }
+    } else if (strstr(type, "hkpBoxShape")) {
+        if (peek(shape + 32, half, 12)) wall_later(t, centre, half, width, colour, hazard);
+    } else if (strstr(type, "hkpConvexVerticesShape")) {
+        if (peek(shape + 32, half, 12) && peek(shape + 48, centre, 12)) wall_later(t, centre, half, width, colour, hazard);
+    } else if (strstr(type, "hkpListShape")) {
+        if (peek(shape + 48, half, 12) && peek(shape + 64, centre, 12)) wall_later(t, centre, half, width, colour, hazard);
+    } else if (strstr(type, "hkpCylinderShape")) {
+        float a[4], b[4], p[3], q[3];
+        if (!peek(shape + 32, a, 12) || !peek(shape + 48, b, 12)) return;
+        hk_place(t, a, p);
+        hk_place(t, b, q);
+        world_line(v, p, q, 3.0f * ui, colour);
+    }
+}
+
+/* The road's height around a spot, seen from above: the lowest of the AI
+   road's nodes within 30 m (where roads cross over, the lower one), else the
+   nearest node's. */
+static float road_height(const float *at) {
+    float low = 1e9f, nearest = 1e12f, height = -1e9f;
+    for (int i = 0; i < g_track.n; i++) {
+        float dx = g_track.centre[i][0] - at[0], dz = g_track.centre[i][2] - at[2], d = dx * dx + dz * dz;
+        if (d < 900.0f && g_track.centre[i][1] < low) low = g_track.centre[i][1];
+        if (d < nearest) nearest = d, height = g_track.centre[i][1];
+    }
+    return low < 1e9f ? low : height;
+}
+
+static void draw_walls(const View *v, float ui) {
+    DWORD world = word(HK_WORLD);
+    if (world != g_wall_world) {
+        g_wall_world = world;
+        g_wall_meshes = g_wall_bodies = 0;
+        sight_forget();
+    }
+    if (!world) return;
+    g_wall_box_count = 0;
+    /* The fixed island, then the arrays of active and inactive ones. */
+    DWORD lists[2][2] = {{word(world + 0x28), word(world + 0x2C)}, {word(world + 0x34), word(world + 0x38)}};
+    for (int list = -1; list < 2; list++) {
+        DWORD islands = list < 0 ? 1 : lists[list][1];
+        for (DWORD i = 0; i < islands && i < 2048; i++) {
+            DWORD island = list < 0 ? word(world + 0x20) : word(lists[list][0] + 4 * i);
+            DWORD bodies = word(island + 0x48), n = word(island + 0x4C);
+            for (DWORD b = 0; bodies && b < n && b < 2048; b++) draw_body(v, ui, word(bodies + 4 * b));
+        }
+    }
+    if (g_track.n) {
+        float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+        for (int i = 0; i < g_track.n; i++)
+            for (int k = 0; k < 2; k++) {
+                float at = g_track.centre[i][2 * k];
+                lo[k] = fminf(lo[k], at - 300.0f), hi[k] = fmaxf(hi[k], at + 300.0f);
+            }
+        sight_build(lo, hi);
+    }
+    float from[3] = {g_wall_from[0], g_wall_from[1] + 1.2f, g_wall_from[2]};
+    /* Obstacles out of sight are left out; a flagged hazard never is. On the
+       map they are solid bricks. */
+    int order[WALL_BOXES];
+    for (int n = 0; n < g_wall_box_count; n++) order[n] = n;
+    if (!g_wall_screen) {
+        g_brick_view = v;
+        qsort(order, (size_t)g_wall_box_count, sizeof *order, by_distance);
+    }
+    for (int n = 0; n < g_wall_box_count; n++) {
+        int i = order[n];
+        float at[3];
+        hk_place(g_wall_box[i].t, g_wall_box[i].centre, at);
+        /* A piece waiting overhead for its power play is not in the way yet,
+           and one wholly under the road never is. `tall` is half the box's
+           height as it lies. */
+        const float *r = g_wall_box[i].t, *h = g_wall_box[i].half;
+        float tall = fabsf(r[1]) * h[0] + fabsf(r[5]) * h[1] + fabsf(r[9]) * h[2];
+        if (at[1] - tall > g_wall_from[1] + 5.0f || at[1] + tall < road_height(at) - 0.3f) continue;
+        /* By where the box is, which can be far from the body's origin. */
+        float dx = at[0] - g_wall_from[0], dz = at[2] - g_wall_from[2];
+        float reach = g_wall_screen ? WALL_RANGE_SCREEN * 1.4f : WALL_RANGE * 1.4f;
+        if (!g_wall_box[i].flagged && !(dx * dx + dz * dz < reach * reach && sight_clear(from, at))) continue;
+        if (g_wall_screen)
+            wall_box(v, g_wall_box[i].t, g_wall_box[i].centre, g_wall_box[i].half, g_wall_box[i].width,
+                     g_wall_box[i].colour);
+        else
+            wall_brick(v, g_wall_box[i].t, g_wall_box[i].centre, g_wall_box[i].half, g_wall_box[i].colour);
+    }
+}
+#endif
+
+static void draw_server_map(const View *v, float ui) {
+#ifdef OVERLAY_DEV
+    draw_walls(v, ui);
+#endif
+    static int aligned_nodes;
+    unsigned before = g_server_seen;
+    mapfeed_copy(&g_server_map, &g_server_seen);
+    const ServerMap *m = &g_server_map;
+    if (!m->n || !g_track.from_game) return;
+    if (before != g_server_seen || aligned_nodes != g_track.n) {
+        server_align();
+        aligned_nodes = g_track.n;
+    }
+    float p[3], q[3];
+    for (int l = 0; l < m->links; l++) {
+        if (m->from[l] >= MAPFEED_NODES || m->to[l] >= MAPFEED_NODES) continue;
+        int i = g_server_at[m->from[l]], j = g_server_at[m->to[l]];
+        if (!i || !j) continue;
+        for (int c = 0; c < 3; c++) {
+            p[c] = m->node[i - 1].origin[c] + g_server_off[c];
+            q[c] = m->node[j - 1].origin[c] + g_server_off[c];
+        }
+        world_line(v, p, q, 2.0f * ui, COL(236, 72, 200, 230));
+    }
+    for (int i = 0; i < m->n; i++) {
+        const ServerNode *node = &m->node[i];
+        for (int c = 0; c < 3; c++) p[c] = node->a[c] + g_server_off[c], q[c] = node->b[c] + g_server_off[c];
+        world_line(v, p, q, 1.0f * ui, COL(236, 72, 200, 110));
+        if (node->index >= g_track.n) continue;
+        float sum = 0;
+        for (int c = 0; c < 3; c++) {
+            p[c] = node->origin[c] + g_server_off[c];
+            float e = p[c] - g_track.centre[node->index][c];
+            sum += e * e;
+        }
+        if (sum > 25) world_line(v, p, g_track.centre[node->index], 2.0f * ui, COL(248, 60, 60, 255));
+    }
+    /* The cars the server drives, as it means them: a cyan mast where each
+       should be, an arrow the way it heads, a thin line to what it steers
+       for. */
+    ServerCar car[MAPFEED_CARS];
+    int cars = mapfeed_cars(car);
+    for (int i = 0; i < cars; i++) {
+        float at[3], top[3], nose[3], aim[3];
+        for (int c = 0; c < 3; c++) at[c] = car[i].pos[c] + g_server_off[c];
+        memcpy(top, at, sizeof top);
+        memcpy(nose, at, sizeof nose);
+        top[1] += 6.0f;
+        nose[0] += 7.0f * sinf(car[i].yaw);
+        nose[2] += 7.0f * cosf(car[i].yaw);
+        aim[0] = car[i].target[0] + g_server_off[0];
+        aim[1] = at[1];
+        aim[2] = car[i].target[1] + g_server_off[2];
+        nose[1] += 1.0f;
+        float low[3] = {at[0], at[1] + 1.0f, at[2]};
+        world_line(v, at, top, 3.0f * ui, COL(40, 220, 255, 255));
+        world_line(v, low, nose, 5.0f * ui, COL(40, 220, 255, 255));
+        world_line(v, low, aim, 1.5f * ui, COL(40, 220, 255, 140));
+    }
+}
+
 
 /* A convex polygon, clipped at the near plane, drawn as a fan. */
 static void world_poly(const View *v, const float *const *p, int count, DWORD c) {
@@ -1837,6 +2482,7 @@ static void camera_view(View *v, float cam[4][4], float x, float y, float w, flo
     v->cx = x + w * 0.5f;
     v->cy = y + h * 0.5f;
     v->far_z = 1000.0f;
+    v->map = 0;
 }
 
 /* ---- Overlay state ----------------------------------------------------- */
@@ -2036,6 +2682,137 @@ static void world_box(const View *v, const Car *c, float width, DWORD colour, DW
    outline: edges first, then an opaque surface over them, so where links
    overlap (junctions, node chains side by side) the edges inside the road
    are covered and only its outline shows; give twice the visible width. */
+static const Road *g_sort_road;
+static int by_height(const void *a, const void *b) {
+    const Road *r = g_sort_road;
+    int i = *(const int *)a, j = *(const int *)b;
+    float x = r->centre[r->a[i]][1] + r->centre[r->b[i]][1], y = r->centre[r->a[j]][1] + r->centre[r->b[j]][1];
+    return x < y ? -1 : x > y ? 1 : i - j;
+}
+
+#ifdef OVERLAY_DEV
+/* The map's road, widened or narrowed to the first wall on each side of the
+   AI's line. Looked for this far above the road, so kerbs and bumps pass
+   under; only upright faces count. Never narrower than the AI's width, which
+   is known drivable, and that where no wall is within reach. One ray slips
+   between posts and the next clips one, so each edge is the middle value of
+   the points around it, then averaged. Worked out once for a track and its
+   walls. */
+#define EDGE_HEIGHT 0.4f
+#define EDGE_REACH 30.0f
+#define EDGE_WINDOW 5 /* points each side */
+static float g_wide[2][MAX_CURVE_POINTS][3];
+static int g_wide_of[3];
+
+static void widen_road(void) {
+    if (g_wide_of[0] == g_grid_of && g_wide_of[1] == g_track.n && g_wide_of[2] == g_track.links) return;
+    g_wide_of[0] = g_grid_of, g_wide_of[1] = g_track.n, g_wide_of[2] = g_track.links;
+    static float reach[2][MAX_CURVE_POINTS], middle[2][MAX_CURVE_POINTS], half[2][MAX_CURVE_POINTS];
+    int rays = 0, met = 0, wider = 0, points = 0;
+    float gained = 0;
+    for (int l = 0; l < g_track.links; l++)
+        for (int side = 0; side < 2; side++) {
+            float(*edge)[3] = side ? g_tc_right : g_tc_left;
+            for (int k = g_tc_start[l]; k < g_tc_start[l] + g_tc_count[l]; k++) {
+                float c[3], d[3], end[3];
+                for (int a = 0; a < 3; a++) c[a] = 0.5f * (g_tc_left[k][a] + g_tc_right[k][a]);
+                float x = edge[k][0] - c[0], z = edge[k][2] - c[2], length = sqrtf(x * x + z * z);
+                half[side][k] = reach[side][k] = length;
+                if (length < 0.1f) continue;
+                d[0] = c[0], d[1] = c[1] + EDGE_HEIGHT, d[2] = c[2];
+                end[0] = c[0] + x / length * EDGE_REACH, end[1] = d[1], end[2] = c[2] + z / length * EDGE_REACH;
+                float hit = sight_first(d, end, 1);
+                rays++;
+                if (hit < 1.0f) reach[side][k] = fmaxf(length, hit * EDGE_REACH), met++;
+            }
+        }
+    /* The middle value first (into `middle`), then the average of those. */
+    static int before[MAX_NODES], after[MAX_NODES];
+    for (int n = 0; n < MAX_NODES; n++) before[n] = after[n] = -1;
+    for (int l = 0; l < g_track.links; l++)
+        if (g_tc_count[l] >= 2) before[g_track.b[l]] = after[g_track.a[l]] = l;
+    for (int pass = 0; pass < 2; pass++)
+        for (int l = 0; l < g_track.links; l++) {
+            int s0 = g_tc_start[l], n = g_tc_count[l];
+            int prev = before[g_track.a[l]], next = after[g_track.b[l]];
+            for (int side = 0; side < 2; side++)
+                for (int k = 0; k < n; k++) {
+                    const float *from = pass ? middle[side] : reach[side];
+                    float near_by[2 * EDGE_WINDOW + 1];
+                    int count = 0;
+                    for (int o = -EDGE_WINDOW; o <= EDGE_WINDOW; o++) {
+                        /* past an end, into the joined link (its shared point is skipped) */
+                        int j = k + o, at = -1;
+                        if (j >= 0 && j < n)
+                            at = s0 + j;
+                        else if (j < 0 && prev >= 0 && g_tc_count[prev] - 1 + j >= 0)
+                            at = g_tc_start[prev] + g_tc_count[prev] - 1 + j;
+                        else if (j >= n && next >= 0 && j - n + 1 < g_tc_count[next])
+                            at = g_tc_start[next] + j - n + 1;
+                        if (at < 0) continue;
+                        float value = from[at];
+                        int i = count++;
+                        for (; i > 0 && near_by[i - 1] > value; i--) near_by[i] = near_by[i - 1];
+                        near_by[i] = value;
+                    }
+                    if (!pass) {
+                        middle[side][s0 + k] = near_by[count / 2];
+                        continue;
+                    }
+                    float sum = 0;
+                    for (int i = 0; i < count; i++) sum += near_by[i];
+                    float(*edge)[3] = side ? g_tc_right : g_tc_left;
+                    float(*wide)[3] = g_wide[side];
+                    int at = s0 + k;
+                    float length = half[side][at], open = fmaxf(length, sum / (float)count);
+                    memcpy(wide[at], edge[at], 12);
+                    if (length < 0.1f) continue;
+                    float cx = 0.5f * (g_tc_left[at][0] + g_tc_right[at][0]);
+                    float cz = 0.5f * (g_tc_left[at][2] + g_tc_right[at][2]);
+                    wide[at][0] = cx + (edge[at][0] - cx) / length * open;
+                    wide[at][2] = cz + (edge[at][2] - cz) / length * open;
+                    points++;
+                    wider += open > length + 1.0f;
+                    gained += open - length;
+                }
+        }
+    /* Segments meeting at a node have their own edge points there: join them
+       in the middle, easing over the next few points so no step is left. */
+    static float join[2][MAX_NODES][2];
+    static int joined[2][MAX_NODES];
+    memset(join, 0, sizeof join);
+    memset(joined, 0, sizeof joined);
+    for (int pass = 0; pass < 2; pass++)
+        for (int l = 0; l < g_track.links; l++) {
+            int s0 = g_tc_start[l], n = g_tc_count[l];
+            if (n < 2) continue;
+            for (int side = 0; side < 2; side++)
+                for (int end = 0; end < 2; end++) {
+                    int node = end ? g_track.b[l] : g_track.a[l], at = end ? s0 + n - 1 : s0;
+                    if (!pass) {
+                        join[side][node][0] += g_wide[side][at][0];
+                        join[side][node][1] += g_wide[side][at][2];
+                        joined[side][node]++;
+                        continue;
+                    }
+                    float dx = join[side][node][0] / (float)joined[side][node] - g_wide[side][at][0];
+                    float dz = join[side][node][1] / (float)joined[side][node] - g_wide[side][at][2];
+                    int ease = n / 2 < 4 ? n / 2 : 4;
+                    if (ease < 1) ease = 1;
+                    for (int j = 0; j < ease; j++) {
+                        float share = 1.0f - (float)j / (float)ease;
+                        float *p = g_wide[side][end ? at - j : at + j];
+                        p[0] += dx * share;
+                        p[2] += dz * share;
+                    }
+                }
+        }
+    say("road edges: %d triangles of %d meshes; %d of %d rays met a wall; %d of %d edge points over 1 m wider than "
+        "the AI's, by %.1f m on average over all",
+        g_tri_count, g_wall_meshes, met, rays, wider, points, (double)(gained / (float)(points ? points : 1)));
+}
+#endif
+
 static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int outline) {
     /* The file's roads only where they are this track's graph;
        elsewhere (a track with no reconstruction yet) the game's
@@ -2049,6 +2826,18 @@ static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int ou
     float(*cl)[3] = road == &g_roads ? g_curve_left : road == &g_track ? g_tc_left : NULL;
     float(*cr)[3] = road == &g_roads ? g_curve_right : g_tc_right;
     const int *cs = road == &g_roads ? g_curve_start : g_tc_start, *cc = road == &g_roads ? g_curve_count : g_tc_count;
+#ifdef OVERLAY_DEV
+    if (v->map && road == &g_track && g_track.from_game && g_cell_start) {
+        widen_road();
+        cl = g_wide[0];
+        cr = g_wide[1];
+    }
+#endif
+    /* Higher road is painted over lower, as seen from above. */
+    static int order[MAX_NODES];
+    for (int l = 0; l < road->links; l++) order[l] = l;
+    g_sort_road = road;
+    qsort(order, (size_t)road->links, sizeof *order, by_height);
     /* Sections of the game's track that were open in this race and closed
        again (a shortcut) in borderless grey first, the open road over them. */
     for (int step = 0; step < 4; step++) {
@@ -2062,7 +2851,8 @@ static void draw_road(const View *v, DWORD fill, DWORD edge, float width, int ou
             f = (a << 24) | (((f >> 16 & 255) * a / 255) << 16) | (((f >> 8 & 255) * a / 255) << 8) |
                 ((f & 255) * a / 255);
         }
-        for (int l = 0; l < road->links; l++) {
+        for (int n = 0; n < road->links; n++) {
+            int l = order[n];
             if (link_shown(road, l) != open || (!open && (road != &g_track || !g_track_was_open[l]))) continue;
             int i = road->a[l], j = road->b[l];
             if (cl && cc[l] >= 2) {
@@ -2158,6 +2948,7 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
     v.cx = px + pw * 0.5f;
     v.cy = py + ph * 0.5f;
     v.far_z = span * 4.0f;
+    v.map = 1;
     g_world_layer = L_MAP;
 
     /* Who is driving sets the road's colour, always with no edge lines
@@ -2184,6 +2975,12 @@ static void build_map(float px, float py, float pw, float ph, float ui, const Ca
                        g_trail[b].drifting ? COL(251, 146, 60, 255) : COL(226, 232, 240, 180));
         }
     }
+
+#ifdef OVERLAY_DEV
+    memcpy(g_wall_from, you->pos, sizeof g_wall_from);
+    g_wall_screen = 0;
+#endif
+    draw_server_map(&v, ui);
 
     /* Other cars: grey AI, pink players; names only in debug */
     g_label_bounds = g_map_rect;
@@ -2244,6 +3041,7 @@ static void label(float x, float y, float ui, DWORD c, const char *s) {
 
 static void draw_world(const View *pv, float ui, const Car *cars, int count, const Car *you) {
     const View v = *pv;
+#ifndef OVERLAY_DEV /* dev builds show the real walls; the AI's road confuses them */
     /* Track ribbon */
     draw_road(&v, COL(75, 85, 99, 45), COL(34, 211, 238, 220), 3 * ui, 0);
     /* The reconstructed tiles joined along the game's open links */
@@ -2258,6 +3056,7 @@ static void draw_world(const View *pv, float ui, const Car *cars, int count, con
         for (int l = 0; l < g_track.links; l++)
             if (g_track.drivable[l])
                 world_line(&v, g_track.centre[g_track.a[l]], g_track.centre[g_track.b[l]], 1.5f * ui, COL(255, 255, 255, 130));
+#endif
 
     /* Your trail, orange where the game flagged a drift */
     for (int i = 1; i < g_trail_count; i++) {
@@ -2880,6 +3679,28 @@ static void probe_log(const Car *cars, int count, int live) {
             prev_valid[s] = 0;
             names[s][0] = 0;
         }
+    /* For the server, which drives some of these: where the game has them. */
+    SeenCar theirs[MAPFEED_CARS];
+    int others = 0;
+    for (int i = 0; i < count && g_server_map.n && others < MAPFEED_CARS; i++) {
+        if (cars[i].local || cars[i].ai || cars[i].slot < 0) continue;
+        SeenCar *s = &theirs[others++];
+        memset(s, 0, sizeof *s);
+        s->slot = (unsigned char)cars[i].slot;
+        strncpy(s->name, cars[i].name, sizeof s->name - 1);
+        for (int c = 0; c < 3; c++) s->pos[c] = cars[i].pos[c] - g_server_off[c];
+    }
+    mapfeed_report(theirs, others);
+    if (g_track.from_game) {
+        unsigned short shut[MAPFEED_CLOSED][2];
+        int closed = 0;
+        for (int l = 0; l < g_track.links && closed < MAPFEED_CLOSED; l++) {
+            if (g_track.drivable[l]) continue;
+            shut[closed][0] = (unsigned short)g_track.a[l];
+            shut[closed++][1] = (unsigned short)g_track.b[l];
+        }
+        mapfeed_closed((const unsigned short (*)[2])shut, closed);
+    }
     Progress pr[16];
     int n = read_progress(pr, 16);
     for (int i = 0; i < n; i++) {
@@ -2898,6 +3719,21 @@ static void probe_log(const Car *cars, int count, int live) {
         prev_time[i] = t;
         prev_valid[i] = 1;
     }
+#ifdef OVERLAY_DEV
+    /* Every second, what the game holds for each car, to set against the
+       server's log of what it sent. */
+    static ULONGLONG traced;
+    if (now - traced < 1000) return;
+    traced = now;
+    for (int i = 0; i < count; i++) {
+        const Car *c = &cars[i];
+        const Progress *p = c->slot >= 0 && c->slot < n ? &pr[c->slot] : NULL;
+        say("trace: slot %d (%s) %s flags %02x pos %.1f %.1f %.1f mph %.0f laps %d dist %.1f time %.3f",
+            c->slot, c->name[0] ? c->name : "?", c->local ? "local" : c->ai ? "ai" : "remote",
+            c->flags, (double)c->pos[0], (double)c->pos[1], (double)c->pos[2], (double)c->mph,
+            p ? p->laps : -1, p ? (double)p->distance : 0.0, p ? (double)p->time : 0.0);
+    }
+#endif
 }
 
 /* UI scale from the render height: 0.75 at 1080p (a bit smaller than 1:1)
@@ -2983,6 +3819,8 @@ static void build(float W, float H) {
         InterlockedExchange(&g_ad_online_remote, remote);
     }
     probe_log(cars, count, live);
+#ifdef OVERLAY_DEV
+#endif
     /* Your car's state words as they change, to learn what a wreck that the
        overlay misses (a survival bomb, say) looks like. */
     {
@@ -3141,6 +3979,11 @@ static void build(float W, float H) {
         g_label_bounds.right = (LONG)W;
         g_label_bounds.bottom = (LONG)H;
         draw_world(&v, ui, cars, count, you);
+#ifdef OVERLAY_DEV
+        memcpy(g_wall_from, you->pos, sizeof g_wall_from);
+        g_wall_screen = 1;
+        draw_walls(&v, ui); /* the walls and obstacle boxes, on the road itself */
+#endif
         g_world_layer = L_MAP;
     }
 }
@@ -4345,6 +5188,8 @@ static int hook_mask(void) {
 static void overlay(IDirect3DDevice9 *d) {
     int mask = hook_mask();
     if (mask & HOOK_BIND) maybe_hook_bind();
+    maybe_hook_mapfeed();
+    maybe_hook_gamelog();
     if (mask & HOOK_BOOT) {
         maybe_boot_start();
         maybe_hook_xinput();
@@ -4442,12 +5287,15 @@ static void overlay(IDirect3DDevice9 *d) {
             static DWORD route_next, route_up_at;
             static int route_was_up;
             DWORD now = GetTickCount();
-            int pp_idx = route_auto ? route_hexagon_idx() : 0;
+            /* Watched in every race, so the log says when a route change
+               could have been fired; only F9 fires it. */
+            int pp_idx = ad_in_race_now() ? route_hexagon_idx() : 0;
             int prompt_up = pp_idx != 0;
             if (prompt_up && !route_was_up) {
                 say("dev: route-switch prompt shown (pp idx %d)", pp_idx);
                 route_next = now;
             }
+            if (!prompt_up && route_was_up) say("dev: route-switch prompt gone");
             route_was_up = prompt_up;
             if (key_pressed(VK_F9)) {
                 route_auto = !route_auto;
@@ -5131,8 +5979,13 @@ static void unhook(void) {
         }
         g_cursor_slots[ci] = NULL;
     }
+#ifdef OVERLAY_DEV
+    sight_forget();
+#endif
     boot_unhook_xinput();
     bind_unhook();
+    mapfeed_unhook();
+    gamelog_unhook();
     thread_unhook();
     ui_uninstall();
     if (g_ad_state == 1) {

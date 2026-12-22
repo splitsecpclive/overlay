@@ -306,9 +306,13 @@ void maybe_hook_threads(void) {
         (void *)g_game_lo, (void *)g_game_hi);
 }
 
+static void *g_crash_first; /* the vectored handler below */
+
 void thread_unhook(void) {
     DWORD old;
     int i, s;
+    if (g_crash_first) RemoveVectoredExceptionHandler(g_crash_first);
+    g_crash_first = NULL;
     for (i = g_n - 1; i >= 0; i--) {
         if (g_slots[i] && VirtualProtect(g_slots[i], 4, PAGE_READWRITE, &old)) {
             InterlockedExchangePointer((void *volatile *)g_slots[i], (void *)g_slot_orig[i]);
@@ -373,12 +377,34 @@ static LONG WINAPI th_crash_filter(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* The unhandled filter above can be replaced by the game's own, which left a
+   crash with no address at all. A vectored handler sees every access
+   violation first, handled or not, so only those in the game's image are
+   logged, and only the first of each address. */
+static LONG WINAPI th_crash_first(EXCEPTION_POINTERS *ep) {
+    static UINT_PTR seen[32];
+    static int used;
+    const EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    UINT_PTR at = (UINT_PTR)r->ExceptionAddress;
+    UINT_PTR base = (UINT_PTR)GetModuleHandleA(NULL);
+    int i;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || at < base || at >= base + 0x2000000)
+        return EXCEPTION_CONTINUE_SEARCH;
+    for (i = 0; i < used && seen[i] != at; i++) {}
+    if (i < used || used >= 32) return EXCEPTION_CONTINUE_SEARCH;
+    seen[used++] = at;
+    say("crash: access violation at game+0x%lx %s address %08lx", (unsigned long)(at - base),
+        r->ExceptionInformation[0] ? "writing" : "reading", (unsigned long)r->ExceptionInformation[1]);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 void maybe_hook_crash_dump(void) {
     if (!th_switch_on("crashdump")) {
         say("crash: dump filter disabled by overlay.ini (crashdump=0)");
         return;
     }
     SetUnhandledExceptionFilter(th_crash_filter);
+    if (!g_crash_first) g_crash_first = AddVectoredExceptionHandler(1, th_crash_first);
 }
 #else
 void maybe_hook_threads(void) {}

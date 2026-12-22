@@ -20,17 +20,17 @@ set HERE=%~dp0
 set OUT=%HERE%build\x86
 if not exist "%OUT%" mkdir "%OUT%"
 rem Development build: injected overlay.dll, with live replacement support.
-for %%f in (overlay paste bindhook boot proxy threadhook) do cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /DOVERLAY_DEV /c "%HERE%%%f.c" /Fo:"%OUT%\dev-%%f.obj" || exit /b 1
-link /nologo /DLL "%OUT%\dev-overlay.obj" "%OUT%\dev-paste.obj" "%OUT%\dev-bindhook.obj" "%OUT%\dev-boot.obj" "%OUT%\dev-proxy.obj" "%OUT%\dev-threadhook.obj" /OUT:"%OUT%\overlay.dll" /DEF:"%HERE%dinput8.def"
+for %%f in (overlay paste bindhook mapfeed gamelog boot proxy threadhook) do cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /DOVERLAY_DEV /c "%HERE%%%f.c" /Fo:"%OUT%\dev-%%f.obj" || exit /b 1
+link /nologo /DLL "%OUT%\dev-overlay.obj" "%OUT%\dev-paste.obj" "%OUT%\dev-bindhook.obj" "%OUT%\dev-mapfeed.obj" "%OUT%\dev-gamelog.obj" "%OUT%\dev-boot.obj" "%OUT%\dev-proxy.obj" "%OUT%\dev-threadhook.obj" /OUT:"%OUT%\overlay.dll" /DEF:"%HERE%dinput8.def"
 if errorlevel 1 exit /b 1
-link /nologo /DLL "%OUT%\dev-overlay.obj" "%OUT%\dev-paste.obj" "%OUT%\dev-bindhook.obj" "%OUT%\dev-boot.obj" "%OUT%\dev-proxy.obj" "%OUT%\dev-threadhook.obj" /OUT:"%OUT%\splitsecpclive-overlay-dev.asi" /NOIMPLIB /NOEXP
+link /nologo /DLL "%OUT%\dev-overlay.obj" "%OUT%\dev-paste.obj" "%OUT%\dev-bindhook.obj" "%OUT%\dev-mapfeed.obj" "%OUT%\dev-gamelog.obj" "%OUT%\dev-boot.obj" "%OUT%\dev-proxy.obj" "%OUT%\dev-threadhook.obj" /OUT:"%OUT%\splitsecpclive-overlay-dev.asi" /NOIMPLIB /NOEXP
 if errorlevel 1 exit /b 1
 rem Release build: dinput8.dll, and the same objects without the DirectInput
 rem exports for an ASI loader; neither needs runtime replacement.
-for %%f in (overlay paste bindhook boot proxy threadhook) do cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /c "%HERE%%%f.c" /Fo:"%OUT%\rel-%%f.obj" || exit /b 1
-link /nologo /DLL "%OUT%\rel-overlay.obj" "%OUT%\rel-paste.obj" "%OUT%\rel-bindhook.obj" "%OUT%\rel-boot.obj" "%OUT%\rel-proxy.obj" "%OUT%\rel-threadhook.obj" /OUT:"%OUT%\dinput8.dll" /DEF:"%HERE%dinput8.def"
+for %%f in (overlay paste bindhook mapfeed gamelog boot proxy threadhook) do cl /nologo /O2 /W4 /MT /D_CRT_SECURE_NO_WARNINGS /c "%HERE%%%f.c" /Fo:"%OUT%\rel-%%f.obj" || exit /b 1
+link /nologo /DLL "%OUT%\rel-overlay.obj" "%OUT%\rel-paste.obj" "%OUT%\rel-bindhook.obj" "%OUT%\rel-mapfeed.obj" "%OUT%\rel-gamelog.obj" "%OUT%\rel-boot.obj" "%OUT%\rel-proxy.obj" "%OUT%\rel-threadhook.obj" /OUT:"%OUT%\dinput8.dll" /DEF:"%HERE%dinput8.def"
 if errorlevel 1 exit /b 1
-link /nologo /DLL "%OUT%\rel-overlay.obj" "%OUT%\rel-paste.obj" "%OUT%\rel-bindhook.obj" "%OUT%\rel-boot.obj" "%OUT%\rel-proxy.obj" "%OUT%\rel-threadhook.obj" /OUT:"%OUT%\splitsecpclive-overlay.asi" /NOIMPLIB /NOEXP
+link /nologo /DLL "%OUT%\rel-overlay.obj" "%OUT%\rel-paste.obj" "%OUT%\rel-bindhook.obj" "%OUT%\rel-mapfeed.obj" "%OUT%\rel-gamelog.obj" "%OUT%\rel-boot.obj" "%OUT%\rel-proxy.obj" "%OUT%\rel-threadhook.obj" /OUT:"%OUT%\splitsecpclive-overlay.asi" /NOIMPLIB /NOEXP
 if errorlevel 1 exit /b 1
 rem Minimal ASI loader (proxy.c forwarding + asiloader.c loading *.asi on a
 rem thread). For local development only: Ultimate ASI Loader's dinput8

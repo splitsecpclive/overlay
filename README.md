@@ -173,6 +173,10 @@ the known runaway-worker starts, are shown in red.
 Everything comes from the game's memory, with the addresses in the server
 repository's `docs/game-internals.md` (github.com/splitsecpclive/server).
 
+With `server_map=1` in `overlay.ini` the overlay asks the server for its solved road map of the track (the server needs `SPLITSECPC_MAP_FEED=1`), from the same race tunnel port the game talks to, and draws it in magenta over the game's graph, with a red tie where a node is more than 5 m off. It asks again every 10 s, so during a race you see the server rebuild it from what has been driven. `overlay.log` says how far off it is. The request goes out when the game sends to that port, so only in a race with another player or a stand-in. Before the first request the overlay says hello on the port the game reaches the server on, and only asks a server that answers: an older one would pass the request on to the other player. It also draws the cars the server itself drives (stand-ins), as the server means them: a cyan mast where each should be, an arrow the way it heads and a thin line to the point it steers for. A development build logs them once a second (`server car:`), beside the game's own cars (`trace:`).
+
+With `game_log=1` the overlay also writes the game's own log messages to `game.log` beside the game: the retail build still sends them to an empty print function (Steam build only), which the overlay redirects. A message among the last 64 is not repeated.
+
 ## Reading the game's state (dev build only)
 
 The development build (`splitsecpclive-overlay-dev.asi` / the injected
@@ -180,6 +184,8 @@ The development build (`splitsecpclive-overlay-dev.asi` / the injected
 the DLL about four times a second, so a lab driver reads where the game is
 with one `cat` instead of a screenshot (the file is replaced in one step, never
 half written):
+
+The development build also appends every change of the start countdown (`_root.SetCountdown`, per movie) to `countdown.log` beside the game, with the time and frame, and rewrites `overlay.state` on the next frame after one: the state file alone is written every 15 frames.
 
 ```
 time=03:47:13.144     wall clock of the write (same clock as overlay.log)
