@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.0](https://github.com/splitsecpclive/overlay/compare/v0.8.0...v0.9.0) (2026-12-22)
+
+
+### Features
+
+* **overlay:** development views of the server's map and the track's hazards ([e183c0f](https://github.com/splitsecpclive/overlay/commit/e183c0f498a11c61dda3d955c0a9960f94fd6d9b))
+* **overlay:** log the stack and dump full memory on a crash ([ada3038](https://github.com/splitsecpclive/overlay/commit/ada30381221c689a5d6e7a2d61b8bf7405893bb5))
+
+
+### Bug Fixes
+
+* **overlay:** hook the server map feed on Windows ([5b0c1ee](https://github.com/splitsecpclive/overlay/commit/5b0c1eebc5b61a2ecedaff891df17db5cb3ae2af))
+* **overlay:** outvote a wrong lap total on the local car ([cd49857](https://github.com/splitsecpclive/overlay/commit/cd4985758e6a00c69af693b9e2f1c06b933813d2))
+
 ## [0.8.0](https://github.com/splitsecpclive/overlay/compare/v0.7.0...v0.8.0) (2026-12-18)
 
 
