@@ -51,6 +51,8 @@ void ui_hooks_uninstall(void);
 /* bindhook.c */
 void maybe_hook_bind(void);
 void bind_unhook(void);
+void maybe_hook_resolve(void);
+void resolve_unhook(void);
 
 /* mapfeed.c */
 #define MAPFEED_NODES 1024

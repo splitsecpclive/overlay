@@ -5214,7 +5214,10 @@ static int hook_mask(void) {
 
 static void overlay(IDirect3DDevice9 *d) {
     int mask = hook_mask();
-    if (mask & HOOK_BIND) maybe_hook_bind();
+    if (mask & HOOK_BIND) {
+        maybe_hook_bind();
+        maybe_hook_resolve();
+    }
     maybe_hook_mapfeed();
     maybe_hook_gamelog();
     if (mask & HOOK_BOOT) {
@@ -6011,6 +6014,7 @@ static void unhook(void) {
 #endif
     boot_unhook_xinput();
     bind_unhook();
+    resolve_unhook();
     mapfeed_unhook();
     gamelog_unhook();
     thread_unhook();

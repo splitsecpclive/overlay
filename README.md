@@ -3,7 +3,8 @@
 A HUD drawn into Split/Second (PC) itself: a minimap of the road, live
 standings with gaps, and a rev gauge with gear and speed. It reads the game's
 memory and draws over its picture; it changes nothing in the game and sends
-nothing anywhere.
+nothing anywhere. It can also point online play at a server you name (see
+`server` under Install).
 
 ![The HUD in a race at speed: standings top left, the map bottom left, the rev gauge bottom right](docs/race.jpg)
 
@@ -57,6 +58,21 @@ your first own button or key press. `skip_intro=0` and `boot_to_menu=0` in
 `overlay.ini` turn each off (see Settings). This part is adapted from
 [Back on Air](https://github.com/xenophobentx/back-on-air) under the MIT
 licence; see `NOTICE`.
+
+For online play, the overlay can point the game at a server, with no hosts
+file line needed. Create `overlay.ini` next to `SplitSecond.exe` if it is not
+there, and put this in it:
+
+```ini
+[overlay]
+server=splitsecpc.live
+```
+
+`server` takes a host name or an IPv4 address and is read when the game
+starts. It changes only the lookup of the game's own server name,
+`splitsecpclive.quazal.net`. Without it, a hosts file line, the desktop app
+or a server on your own computer work as before; remove it before using the
+desktop app.
 
 On the online sign-in screen, **Ctrl+V** pastes the clipboard into the name
 or password field that has focus (the game's 16-character limit applies).
@@ -519,6 +535,8 @@ boot_to_menu=1    pass the title screen's Press Start (on by default,
                   menu (the game kept pad 0 as its device); use
                   boot_to_menu=0 and a held Enter (keydown, 0.25 s, keyup)
 autodrive=0       F11's toggle, kept across runs like units
+server=           online server to use, a name or IPv4 address (off when
+                  empty; read once at launch)
 ```
 
 Creating `build\x86\capture.request` makes the overlay save the next finished
