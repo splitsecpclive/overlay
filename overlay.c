@@ -3615,7 +3615,7 @@ static int race_running(const Car *you) {
         if (running && !paused && race_finished(you)) running = 0;
     }
     if (running != was) say("race %s", running ? "running: HUD on" : "stopped: HUD off");
-    if (running && !was) want_game_font();
+    if (running && was != 1) want_game_font(); /* also a race first seen under way (hud=0, then F8) */
     was = running;
     return running;
 }
