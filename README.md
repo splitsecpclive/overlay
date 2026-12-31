@@ -51,16 +51,16 @@ On the sign-in screen, **Ctrl+V** pastes into the name or password field.
 Settings go under `[overlay]` in `overlay.ini`, next to `SplitSecond.exe`.
 Restart the game after changing them.
 
-| Setting | Default | What it does |
+| Setting | Values (**default** in bold) | What it does |
 |---|---|---|
-| `server=` | empty | online server to use, a host name or IPv4 address |
-| `hud=0` | 1 | start with the HUD hidden (F8 still shows it) |
-| `units=mph` | kmh | speed and distances in miles |
-| `borderless=0` | 1 | keep the game's exclusive fullscreen (alt-tab can freeze it) |
-| `skip_intro=0` | 1 | watch the intro movies |
-| `boot_to_menu=0` | follows `skip_intro` | stop at the Press Start screen |
-| `free_cursor=0` | 1 | leave the mouse cursor to the game in menus |
-| `cursor_idle_ms=` | 2000 | hide the still cursor after this long (0 = never) |
+| `server` | a host name or IPv4 address; **empty** | online server to use; empty leaves it to the game |
+| `hud` | **`1`** shown, `0` hidden | whether the HUD is shown at launch (F8 toggles it) |
+| `units` | **`kmh`**, `mph` | speed and distances in metric or miles |
+| `borderless` | **`1`** on, `0` off | borderless window; off keeps exclusive fullscreen, where alt-tab can freeze the game |
+| `skip_intro` | **`1`** on, `0` off | skip the intro movies |
+| `boot_to_menu` | `1` on, `0` off; **same as `skip_intro`** | pass the Press Start screen by itself |
+| `free_cursor` | **`1`** on, `0` off | a normal mouse cursor outside races (not active by default under Wine or Proton) |
+| `cursor_idle_ms` | milliseconds, **`2000`**; `0` never | hide the cursor after it has been still this long |
 
 ## Remove
 
