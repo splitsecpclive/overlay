@@ -1,7 +1,0 @@
-{
-  // Static site: Workers Builds runs `pnpm run build` in site/, then `wrangler deploy` uploads dist/.
-  "name": "splitsecpclive-overlay",
-  "compatibility_date": "2026-12-01",
-  "assets": { "directory": "./dist" },
-  "routes": [{ "pattern": "overlay.splitsecpc.live", "custom_domain": true }]
-}
