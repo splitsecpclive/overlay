@@ -36,5 +36,5 @@ const body = marked
 rmSync(here('dist'), { recursive: true, force: true });
 mkdirSync(here('dist'));
 cpSync(here('public'), here('dist'), { recursive: true });
-cpSync(here('../docs'), here('dist/docs'), { recursive: true });
+cpSync(here('../docs'), here('dist/docs'), { recursive: true, filter: (path) => !path.endsWith('.md') });
 writeFileSync(here('dist/index.html'), readFileSync(here('template.html'), 'utf8').replace('<!--readme-->', () => body));

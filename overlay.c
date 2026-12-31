@@ -5306,8 +5306,8 @@ static void overlay(IDirect3DDevice9 *d) {
             }
         }
 #ifdef OVERLAY_DEV
-        { /* Dev only, no HUD prompt (documented in the README's dev
-             section): F9 toggles auto route switch. Route switch is an
+        { /* Dev only, no HUD prompt (documented in
+             docs/development.md): F9 toggles auto route switch. Route switch is an
              L2 powerplay, so this taps RShift only (RCtrl is L1 and
              would fire the wrong powerplay) - and only while the route
              hexagon is actually up: route_hexagon_idx polls the
