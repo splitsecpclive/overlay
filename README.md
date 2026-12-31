@@ -107,7 +107,7 @@ and above the prompt (the F11 prompt itself always reads "AUTODRIVE"),
 with the road pale cyan. Toggle notices go through the game's own HUD
 banner: F11 off reads "AUTO-DRIVE OFF", steering back in reads
 "AUTODRIVE DISENGAGED" in the game's orange alert style. Released builds never engage
-it in an online race. When the game itself puts its AI on your car that
+it in an online race, and leave out its F11 prompt there. When the game itself puts its AI on your car that
 line reads "AI DRIVING" with a grey ring and a grey road, and neither
 F11 nor steering can take the car back until the game hands it over);
 the HUD shows each key beside what it changes, as key caps in the game's

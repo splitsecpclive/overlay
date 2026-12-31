@@ -3943,7 +3943,7 @@ static void build(float W, float H) {
            round the disc sweeping in from top-centre likewise). The
            map zoom follows speed (see build_map), so there is no zoom
            key any more. */
-        {
+        if (!ad_online_blocked()) { /* no prompt for what F11 would refuse */
             const char *label = "AUTODRIVE";
             float kw = text_width(kh * 0.5f, "F11") + kh * 0.9f;
             float total = (kw > kh * 1.3f ? kw : kh * 1.3f) + kh * 0.3f +
@@ -5259,7 +5259,7 @@ static void overlay(IDirect3DDevice9 *d) {
         snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
         WritePrivateProfileStringA("overlay", "autodrive", "0", path);
         say("auto-drive off: released builds do not drive online");
-        ad_notice_toggle("AUTO-DRIVE OFF (ONLINE)");
+        ad_notice_danger("AUTO-DRIVE OFF (ONLINE)");
     }
     /* The moments the game window may retake the front: the start
        countdown's 5 s mark, and then the race starting (its input capture
@@ -5294,7 +5294,7 @@ static void overlay(IDirect3DDevice9 *d) {
                 ad_notice("LOCKED: GAME IS DRIVING");
             } else if (!g_autodrive && ad_online_blocked() && race_active_now()) {
                 say("auto-drive: refused online in a released build");
-                ad_notice("AUTO-DRIVE UNAVAILABLE ONLINE");
+                ad_notice_danger("AUTO-DRIVE UNAVAILABLE ONLINE");
             } else {
                 char path[MAX_PATH];
                 g_autodrive = !g_autodrive;
