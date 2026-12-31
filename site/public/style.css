@@ -1,0 +1,31 @@
+:root{color-scheme:dark;--orange:#c2410c;--orange-hi:#ea580c;--orange-text:#fdba74;--bg:#212529;--text:#dee2e6}
+*{box-sizing:border-box}
+body{font:16px/1.5 'Instrument Sans',system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0;min-height:100vh}
+a{color:#f8f9fa}a:hover{color:var(--orange-text)}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+.backdrop{position:fixed;inset:0;background:url(/backdrop.webp) center/cover;opacity:.18;filter:blur(3px);transform:scale(1.02);pointer-events:none;z-index:-1}
+.site-nav{position:sticky;top:0;z-index:10;background:rgba(0,0,0,.55);-webkit-backdrop-filter:blur(14px) saturate(140%);backdrop-filter:blur(14px) saturate(140%);border-bottom:1px solid rgba(255,255,255,.08)}
+.nav-inner{max-width:60rem;margin:0 auto;padding:.5rem 1rem;display:flex;flex-wrap:wrap;gap:.25rem 1.25rem;align-items:center}
+.nav-inner a{color:rgba(255,255,255,.7);text-decoration:none}.nav-inner a:hover{color:var(--orange-text)}
+.nav-inner .brand{margin-right:auto;display:inline-flex}
+h1{font-weight:600;margin:0 0 .5rem}h2{font-size:1.25rem;margin:0 0 .5rem}
+.card{background:rgba(33,37,41,.62);-webkit-backdrop-filter:blur(14px) saturate(140%);backdrop-filter:blur(14px) saturate(140%);border:1px solid rgba(255,255,255,.12);border-radius:.5rem}
+.card{padding:1rem;margin:1rem 0}
+pre{background:rgba(0,0,0,.6);padding:.5rem;overflow:auto;font-size:12px;max-height:24rem;user-select:text;border-radius:.375rem}
+code{color:var(--orange-text)}
+.site-footer{display:flex;flex-direction:column;align-items:center;gap:.5rem;padding:1rem;text-align:center}
+.footer-card{background:rgba(33,37,41,.5);padding:.5rem 1rem;margin:0}
+.footer-card p{margin:0}.footer-card p:first-child{margin-bottom:.25rem}
+.small{font-size:.875em}
+.credit{display:inline-flex;align-items:center;gap:.25rem;vertical-align:middle}
+.credit img{border-radius:50%}
+.scroll{overflow-x:auto}
+main{max-width:56rem;margin:2rem auto;padding:0 1rem}
+.card{padding:1rem 1.5rem}
+article h1{margin-top:.5rem}article h2{margin:2rem 0 .75rem}
+article img{max-width:100%;height:auto;border-radius:.375rem}
+article table{border-collapse:collapse;width:100%}
+article th,article td{text-align:left;vertical-align:top;padding:.25rem .5rem;border-bottom:1px solid rgba(255,255,255,.12)}
+article code{overflow-wrap:anywhere}article pre code{color:inherit;overflow-wrap:normal}
+.button{display:inline-block;padding:.5rem 1.25rem;color:#fff;background:var(--orange);border-radius:.375rem;text-decoration:none}
+.button:hover{background:var(--orange-hi);color:#fff}

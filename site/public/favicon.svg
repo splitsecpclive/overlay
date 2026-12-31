@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg width="100%" height="100%" viewBox="0 0 120 120" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xml:space="preserve" xmlns:affinity="https://www.affinity.studio/" style="fill-rule:evenodd;clip-rule:evenodd;stroke-linejoin:round;stroke-miterlimit:2;">
+    <path d="M98,0C110.142,0 120,9.858 120,22L120,98C120,110.142 110.142,120 98,120L22,120C9.858,120 0,110.142 0,98L0,22C0,9.858 9.858,0 22,0L98,0Z" style="fill:rgb(194,65,12);"/>
+    <g>
+        <g>
+            <g>
+                <path d="M58.5,6L61.5,6L63,44L57,44L58.5,6Z" style="fill:rgb(244,246,248);fill-rule:nonzero;"/>
+                <path d="M43,20L60,24L77,20L77,24L60,31L43,24L43,20Z" style="fill:rgb(244,246,248);fill-rule:nonzero;"/>
+                <path d="M45,52L3,28L3,35L45,72L45,52Z" style="fill:rgb(244,246,248);fill-rule:nonzero;"/>
+                <path d="M75,52L117,28L117,35L75,72L75,52Z" style="fill:rgb(244,246,248);fill-rule:nonzero;"/>
+            </g>
+            <path d="M60,28C67.958,28 71.859,41.898 74.979,52.062C76.259,56.232 79,60.023 79,65C79,82.109 70.486,96 60,96C49.514,96 41,82.109 41,65C41,60.023 43.72,56.166 45,51.997C48.12,41.832 52.042,28 60,28ZM57.359,84.819L57.359,77.741C57.359,77.741 51.645,77.997 48.008,76.377C47.879,79.447 50.476,85.075 57.359,84.819ZM62.641,84.819C69.524,85.075 72.121,79.447 71.992,76.377C68.355,77.997 62.641,77.741 62.641,77.741L62.641,84.819Z" style="fill:rgb(244,246,248);"/>
+            <path d="M22,51L36,59L33,70C29,72 25.333,70.667 22,66L22,51ZM98,51L84,59L87,70C91,72 94.667,70.667 98,66L98,51Z" style="fill:rgb(244,246,248);fill-rule:nonzero;"/>
+        </g>
+    </g>
+    <path d="M108.5,94C110.432,94 112,95.568 112,97.5C112,99.432 110.432,101 108.5,101L11.5,101C9.568,101 8,99.432 8,97.5C8,95.568 9.568,94 11.5,94L108.5,94Z" style="fill:rgb(244,246,248);"/>
+</svg>
