@@ -74,6 +74,10 @@ starts. It changes only the lookup of the game's own server name,
 or a server on your own computer work as before; remove it before using the
 desktop app.
 
+To use the overlay without its HUD (for the borderless window and alt-tab,
+say), put `hud=0` under `[overlay]` in `overlay.ini`. **F8** still shows the
+HUD until the game is closed.
+
 On the online sign-in screen, **Ctrl+V** pastes the clipboard into the name
 or password field that has focus (the game's 16-character limit applies).
 This types through the keyboard, so characters that need AltGr on the
@@ -535,6 +539,8 @@ boot_to_menu=1    pass the title screen's Press Start (on by default,
                   menu (the game kept pad 0 as its device); use
                   boot_to_menu=0 and a held Enter (keydown, 0.25 s, keyup)
 autodrive=0       F11's toggle, kept across runs like units
+hud=1             0 starts with the HUD hidden; F8 still toggles it (read
+                  once at launch)
 server=           online server to use, a name or IPv4 address (off when
                   empty; read once at launch)
 ```

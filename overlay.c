@@ -2504,7 +2504,7 @@ static void camera_view(View *v, float cam[4][4], float x, float y, float w, flo
 
 /* ---- Overlay state ----------------------------------------------------- */
 
-/* g_visible: the HUD (F8). g_debug: the full-screen projection, the AI line,
+/* g_visible: the HUD (F8; `hud = 0` in overlay.ini starts it hidden). g_debug: the full-screen projection, the AI line,
    other cars, your trail and the input readouts (F10). */
 static int g_visible = 1, g_debug = 0;
 /* Speed in mph instead of km/h (F7; kept in overlay.ini as units = mph). */
@@ -5214,6 +5214,15 @@ static int hook_mask(void) {
 
 static void overlay(IDirect3DDevice9 *d) {
     int mask = hook_mask();
+    /* Once: F8 has the last word for the rest of the run. */
+    static int hud_read;
+    if (!hud_read) {
+        char path[MAX_PATH];
+        hud_read = 1;
+        snprintf(path, sizeof path, "%s\\overlay.ini", g_dir);
+        g_visible = GetPrivateProfileIntA("overlay", "hud", 1, path) != 0;
+        if (!g_visible) say("HUD hidden (hud=0 in overlay.ini; F8 shows it)");
+    }
     if (mask & HOOK_BIND) {
         maybe_hook_bind();
         maybe_hook_resolve();
