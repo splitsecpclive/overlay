@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.10.0](https://github.com/splitsecpclive/overlay/compare/v0.9.0...v0.10.0) (2026-12-31)
+
+
+### Features
+
+* **overlay:** add hud=0 to start with the HUD hidden ([5592f88](https://github.com/splitsecpclive/overlay/commit/5592f8831184d314b777898eeb1c2f31ff22be51)), refs [#11](https://github.com/splitsecpclive/overlay/issues/11)
+* **overlay:** point online play at a configurable server ([2300218](https://github.com/splitsecpclive/overlay/commit/2300218a7f4ee221add9d2e1e9fa377b6ac678d8))
+
+
+### Bug Fixes
+
+* **overlay:** draw text after showing a hidden HUD mid-race ([571a8ea](https://github.com/splitsecpclive/overlay/commit/571a8ea7cf856f03c054a647054f6bd558c8e69d))
+* **overlay:** red alert when auto-drive is unavailable, and no F11 prompt ([982729b](https://github.com/splitsecpclive/overlay/commit/982729bd9324f11b21ed47dd0cd0027b09e39b5f))
+
 ## [0.9.0](https://github.com/splitsecpclive/overlay/compare/v0.8.0...v0.9.0) (2026-12-22)
 
 
