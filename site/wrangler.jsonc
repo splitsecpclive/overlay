@@ -1,0 +1,8 @@
+{
+  // Static site: Workers Builds runs `pnpm run build` in site/, then `wrangler deploy` uploads dist/.
+  // Committed so Wrangler does not auto-configure the project (and install packages) at deploy time.
+  "name": "splitsecond-overlay",
+  "compatibility_date": "2026-12-17",
+  "assets": { "directory": "./dist" },
+  "routes": [{ "pattern": "overlay.splitsecpc.live", "custom_domain": true }]
+}
